@@ -52,11 +52,28 @@ def ticket_task(v):
 
 def acked_call_writes(day, room, call, desk_name=None):
     """호출이 데스크에서 확인됐을 때 남길 기록: 진료 완료 + (데스크가 고른 업무면) 진료 카운트 자동 +1"""
+    if call.get("notice"):   # '다시 알림'은 같은 환자를 다시 부르는 것 → 입실·인원 변화 없음
+        return {}
     cid = call["id"]
-    w = {"days/%s/calls/%s/%s" % (day, room, cid): {"time": call.get("time") or now_hms(),
-                                                    "desk": desk_name or call.get("acked")}}
-    # 상세(업무별) 카운트는 진료실 알림 확인으로만 셈 → 호출 확인에서는 진료 완료만 기록 (두 번 세지 않게)
-    return w
+    tk_ = call.get("ticket") if isinstance(call.get("ticket"), dict) else {}
+    v = tk_.get("v") if isinstance(tk_.get("v"), dict) else {}
+    rec = {"time": call.get("time") or now_hms(), "desk": desk_name or call.get("acked"),
+           "n": ticket_n(v), "at": now_hms()}
+    if tk_.get("id"):   # 어떤 대기 건이 들어갔는지 (입실 취소 시 그 건만 대기로 되돌림)
+        rec["tid"], rec["tv"] = tk_["id"], v
+    # 상세(업무별) 카운트는 진료실 알림 확인으로만 셈 → 호출 확인에서는 진료 완료(인원)만 기록
+    return {"days/%s/calls/%s/%s" % (day, room, cid): rec}
+
+
+def ticket_n(v):
+    """대기 한 건의 인원 (종검 2인 함께 = 2)"""
+    n = v.get("n", 1) if isinstance(v, dict) else 1
+    return 2 if n == 2 else 1
+
+
+def waiting_people(room_node):
+    q = dig(room_node, "queue") or {}
+    return sum(ticket_n(q.get(t)) for t in tickets_today(room_node))
 FONT = "Malgun Gothic"
 BG = "#f7f9fd"
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ClinicCounter13"
@@ -325,7 +342,7 @@ def task_counts(day_node, room):
 def call_count(day_node, room):
     """데스크가 '확인'(환자 들여보냄)한 호출 수 — 업무 카운트와 비교용"""
     c = dig(day_node, "calls", room) or {}
-    return sum(1 for v in c.values() if isinstance(v, dict))
+    return sum(ticket_n(v) for v in c.values() if isinstance(v, dict) and not v.get("cancelled"))
 
 
 CALLS_SINCE = "2026-11-05"   # 이날부터 '진료 완료'를 데스크 호출 확인으로 셈
@@ -334,8 +351,9 @@ CALLS_SINCE = "2026-11-05"   # 이날부터 '진료 완료'를 데스크 호출 
 def completed_count(day_node, room, day, counted):
     """진료 완료 수 = 데스크가 호출 확인한 수.
     기능이 생기기 전 기록(호출 확인 기록이 없던 때)은 진료 카운트로 대신 셈."""
-    calls = dig(day_node, "calls", room) or {}
-    n = sum(1 for v in calls.values() if isinstance(v, dict))
+    calls = {k: v for k, v in (dig(day_node, "calls", room) or {}).items()
+             if isinstance(v, dict) and not v.get("cancelled")}   # 입실 취소한 건은 빼고
+    n = sum(ticket_n(v) for v in calls.values())
     if day < CALLS_SINCE:
         return counted
     if day > CALLS_SINCE:
@@ -825,6 +843,570 @@ def _darker(color, f):
 TASK_COLORS = {0: ("#cfe2ff", "#1d4e9e"), 6: ("#ccefdf", "#1b6a48"), 2: ("#e4ddfb", "#4b3a99"),
                4: ("#ffe2cd", "#984818"), 3: ("#fde0ea", "#9b2f55"), 5: ("#fff0c0", "#856000"),
                7: ("#ffe2cd", "#984818")}
+
+
+# ---------- 기록 창 (달력 / 진료실 비교 / 상세 기록) ----------
+VISIBLE_TASKS = [i for i in range(len(NAMES)) if i not in HIDDEN]
+WEEK_KO = "월화수목금토일"
+
+
+def day_summary(node, room, day, legacy_day=None):
+    """하루·한 진료실: (진료 완료 인원, 업무별 [len(NAMES)], 오전 인원, 오후 인원)"""
+    counts = task_counts(node or {}, room)
+    if isinstance(legacy_day, dict):
+        counts = [a + b for a, b in zip(counts, legacy_counts(legacy_day))]
+    done = dig(node or {}, "done", room) or {}
+    counted = len(done) + sum(counts)
+    total = completed_count(node or {}, room, day, counted)
+    counts = fill_basic(counts, total - len(done))
+    am = pm = 0
+    calls = [v for v in (dig(node or {}, "calls", room) or {}).values()
+             if isinstance(v, dict) and not v.get("cancelled")]
+    if calls and day >= CALLS_SINCE:
+        for v in calls:
+            if str(v.get("time", "")) < "13:00":
+                am += ticket_n(v)
+            else:
+                pm += ticket_n(v)
+        rest = total - am - pm   # 첫날 채운 몫 등
+        am += max(0, rest)
+    else:
+        for v in list(live_events(node or {}).values()) + [x for x in done.values() if isinstance(x, dict)]:
+            if v.get("room", room) != room:
+                continue
+            if str(v.get("time", "")) < "13:00":
+                am += 1
+            else:
+                pm += 1
+        if am + pm < total:
+            am += total - am - pm
+    return total, counts, am, pm
+
+
+def both_up_minutes(node):
+    """두 진료실 프로그램이 동시에 켜져 있던 분 수 (기록 없으면 None)"""
+    up = dig(node or {}, "up") or {}
+    sets = [set((up.get(r) or {}).keys()) for r in ROOMS]
+    if not all(sets):
+        return None
+    return len(sets[0] & sets[1])
+
+
+def hourly_in(node, room):
+    """시간대별 입실 인원 {시: 인원} (입실 취소 제외)"""
+    out = {}
+    for v in (dig(node or {}, "calls", room) or {}).values():
+        if isinstance(v, dict) and not v.get("cancelled"):
+            h = str(v.get("time", ""))[:2]
+            if h.isdigit():
+                out[int(h)] = out.get(int(h), 0) + ticket_n(v)
+    return out
+
+
+def both_up_range(node):
+    """두 방 동시 켜짐: (첫 시각, 마지막 시각, 실제로 둘 다 켜져 있던 분) 또는 None"""
+    up = dig(node or {}, "up") or {}
+    sets = [set((up.get(r) or {}).keys()) for r in ROOMS]
+    if not all(sets):
+        return None
+    both = sorted(sets[0] & sets[1])
+    if not both:
+        return None
+    mins = len(both)
+    fmt = lambda m: "%s:%s" % (m[:2], m[2:])
+    return fmt(both[0]), fmt(both[-1]), mins
+
+
+class _Tabs:
+    """둥근 탭 버튼 (달력 · 진료실 비교 · 상세 기록)"""
+
+    def __init__(self, bar, body, names, on_change=None):
+        self.frames, self.btns, self.cur = [], [], 0
+        self.on_change = on_change
+        for i, n in enumerate(names):
+            f = tk.Frame(body, bg=REC_BG)
+            b = RoundButton(bar, text=n, font=(FONT, 12, "bold"), height=38, radius=10, width=128,
+                            command=lambda i=i: self.select(i))
+            b.pack(side="left", padx=(0, 8))
+            self.frames.append(f)
+            self.btns.append(b)
+
+    def select(self, i):
+        self.cur = int(i)
+        for k, (f, b) in enumerate(zip(self.frames, self.btns)):
+            if k == self.cur:
+                f.pack(fill="both", expand=True)
+                b.config(bg="#1f3a68", fg="white")
+            else:
+                f.pack_forget()
+                b.config(bg="#e3edff" if k == 0 else "white", fg="#1f3a68")
+        if self.on_change:
+            self.on_change(self.cur)
+
+
+REC_BG = "#f2f6fc"
+C1, C2 = "#2f6fd6", "#c06a2b"   # 7번 파랑 · 8번 주황
+
+
+class RecordWindow:
+    """데스크 📊 기록 / 진료실 📅 기록 → 같은 큰 창 (최대화·크기 조절)"""
+
+    def __init__(self, parent, db, runner, topmost=False, tab=1):
+        self.db, self.runner = db, runner
+        self.month = date.today().replace(day=1)
+        self.day = today()
+        self.data = None
+        self.win = tk.Toplevel(parent)
+        self.win.title("진료 기록 · %s / %s 비교" % (room_label("1"), room_label("2")))
+        self.win.geometry("1100x720")
+        self.win.minsize(760, 520)
+        self.win.attributes("-topmost", topmost)
+        try:
+            self.win.state("zoomed")   # 최대화로 열기 (Windows)
+        except tk.TclError:
+            pass
+        self.win.configure(bg=REC_BG)
+        style = ttk.Style(self.win)
+        style.configure("Rec.Treeview", font=(FONT, 11), rowheight=30, background="white", fieldbackground="white")
+        style.configure("Rec.Treeview.Heading", font=(FONT, 11, "bold"))
+        bar = tk.Frame(self.win, bg=REC_BG, padx=16, pady=12)
+        bar.pack(fill="x")
+        tabbar = tk.Frame(bar, bg=REC_BG)
+        tabbar.pack(side="left")
+        right = tk.Frame(bar, bg=REC_BG)
+        right.pack(side="right")
+        tk.Button(right, text="CSV 저장", font=(FONT, 11), relief="groove", bg="white",
+                  command=self.export).pack(side="right")
+        tk.Button(right, text="새로고침", font=(FONT, 11), relief="groove", bg="white",
+                  command=self.load).pack(side="right", padx=6)
+        tk.Button(right, text="오늘", font=(FONT, 11), relief="groove", bg="white",
+                  command=self.go_today).pack(side="right", padx=(12, 6))
+        tk.Button(right, text="▶", relief="groove", bg="white", command=lambda: self.move(1)).pack(side="right")
+        self.title = tk.Label(right, font=(FONT, 13, "bold"), bg=REC_BG, width=11)
+        self.title.pack(side="right")
+        tk.Button(right, text="◀", relief="groove", bg="white", command=lambda: self.move(-1)).pack(side="right")
+        self.span = tk.StringVar(master=self.win, value="day")
+        sp = tk.Frame(right, bg=REC_BG)
+        sp.pack(side="right", padx=(0, 16))
+        tk.Label(sp, text="기간", bg=REC_BG, font=(FONT, 11)).pack(side="left", padx=(0, 4))
+        self.span_box = ttk.Combobox(sp, state="readonly", width=20, font=(FONT, 11))
+        self.span_box.pack(side="left")
+        self.span_box.bind("<<ComboboxSelected>>", lambda e: (
+            self.span.set("day" if self.span_box.current() == 0 else "month"), self.render_cmp()))
+        self.daylab = tk.Label(self.win, font=(FONT, 11, "bold"), fg="#1d62b2", bg=REC_BG, anchor="w", padx=18)
+        self.daylab.pack(fill="x")
+        self.status = tk.Label(self.win, fg="#56647b", font=(FONT, 10), bg=REC_BG, anchor="w", padx=18)
+        self.status.pack(fill="x")
+        body = tk.Frame(self.win, bg=REC_BG, padx=16, pady=6)
+        body.pack(fill="both", expand=True)
+        self.nb = _Tabs(tabbar, body, ["달력", "진료실 비교", "상세 기록"])
+        self.t_cal, self.t_cmp, self.t_det = self.nb.frames
+        self.build_cmp()
+        self.build_det()
+        self.nb.select(max(0, min(2, int(tab) - 1)))   # 1 달력 · 2 진료실 비교 · 3 상세 기록
+        self.load()
+
+    # --- 공통 ---
+    def move(self, off):
+        m = self.month.month + off
+        self.month = date(self.month.year + (m - 1) // 12, (m - 1) % 12 + 1, 1)
+        self.load()
+
+    def go_today(self):
+        self.month = date.today().replace(day=1)
+        self.day = today()
+        self.load()
+
+    def load(self):
+        ym = self.month.strftime("%Y-%m")
+        self.title.config(text="%d년 %d월" % (self.month.year, self.month.month))
+        self.status.config(text="불러오는 중…")
+
+        def fetch():
+            ev = self.db.get("days", {"orderBy": '"$key"', "startAt": '"%s-01"' % ym,
+                                      "endAt": '"%s-31"' % ym}) or {}
+            legacy = {r: self.db.get("legacy/" + r) or {} for r in ROOMS}
+            trash = {r: self.db.get("live/rooms/%s/trash" % r) or {} for r in ROOMS}
+            return ym, normalize(ev), normalize(legacy), normalize(trash)
+
+        def got(res):
+            if res[0] != self.month.strftime("%Y-%m") or not self.win.winfo_exists():
+                return
+            self.data = res
+            if not self.day.startswith(res[0]):
+                self.day = res[0] + "-01"
+            self.status.config(text="")
+            self.render()
+
+        self.runner.submit(fetch, got, lambda e: self.status.config(text="불러오기 실패: %s" % e))
+
+    def summary(self, day):
+        _, ev, legacy, _ = self.data
+        node = ev.get(day) if isinstance(ev.get(day), dict) else {}
+        return {r: day_summary(node, r, day, (legacy.get(r) or {}).get(day)) for r in ROOMS}
+
+    def month_days(self):
+        _, ev, legacy, _ = self.data
+        ds = set(k for k in ev if isinstance(ev.get(k), dict))
+        for r in ROOMS:
+            ds |= set(k for k in (legacy.get(r) or {}) if str(k).startswith(self.data[0]))
+        return sorted(ds)
+
+    def render(self):
+        if not self.data:
+            return
+        try:
+            d = datetime.strptime(self.day, "%Y-%m-%d")
+            self.daylab.config(text="선택한 날: %s (%s) · 달력에서 날짜를 누르면 바뀝니다" % (self.day, WEEK_KO[d.weekday()]))
+        except ValueError:
+            self.daylab.config(text="")
+        self.span_box.config(values=["%s (하루)" % self.day, "%d년 %d월 전체" % (self.month.year, self.month.month)])
+        self.span_box.current(0 if self.span.get() == "day" else 1)
+        self.render_cal()
+        self.render_cmp()
+        self.render_det()
+
+    def pick_day(self, day, tab=1):
+        self.day = day
+        self.render()
+        self.nb.select(tab)
+
+    # --- 달력 ---
+    def render_cal(self):
+        for c in self.t_cal.winfo_children():
+            c.destroy()
+        g = tk.Frame(self.t_cal, bg="white", padx=14, pady=12, highlightthickness=1,
+                     highlightbackground="#dfe5ee")
+        g.pack(fill="both", expand=True)
+        for i, w in enumerate(WEEK_KO):
+            tk.Label(g, text=w, bg="white", font=(FONT, 11, "bold"),
+                     fg="#c0392b" if i == 6 else "#56647b").grid(row=0, column=i, sticky="ew")
+            g.columnconfigure(i, weight=1, uniform="d")
+        first = self.month
+        start = first.weekday()
+        days_in = ((first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)).day
+        _, ev, legacy, _ = self.data
+        for dnum in range(1, days_in + 1):
+            day = "%s-%02d" % (self.data[0], dnum)
+            pos = start + dnum - 1
+            row, col = 1 + pos // 7, pos % 7
+            g.rowconfigure(row, weight=1, uniform="w")
+            sel = day == self.day
+            cell = tk.Frame(g, bg="#eef4fd" if sel else "white", highlightthickness=2 if sel else 1,
+                            highlightbackground="#1d62b2" if sel else "#dfe5ee", padx=6, pady=4)
+            cell.grid(row=row, column=col, sticky="nsew", padx=2, pady=2)
+            tk.Label(cell, text=str(dnum), bg=cell["bg"], font=(FONT, 11, "bold"), anchor="w").pack(fill="x")
+            has = isinstance(ev.get(day), dict) or any(day in (legacy.get(r) or {}) for r in ROOMS)
+            if has:
+                s = self.summary(day)
+                a, b = s["1"][0], s["2"][0]
+                for txt, fg in (("%s %d" % (room_label("1").replace(" 진료실", ""), a), C1),
+                                ("%s %d" % (room_label("2").replace(" 진료실", ""), b), C2),
+                                ("차 %+d" % (a - b), "#56647b")):
+                    tk.Label(cell, text=txt, bg=cell["bg"], fg=fg, font=(FONT, 10), anchor="w").pack(fill="x")
+            for wdg in [cell] + list(cell.winfo_children()):
+                wdg.bind("<Button-1>", lambda e, day=day: self.pick_day(day, 1))
+                wdg.config(cursor="hand2")
+
+    # --- 진료실 비교 ---
+    def build_cmp(self):
+        wrap = tk.Frame(self.t_cmp, bg=REC_BG)
+        wrap.pack(fill="both", expand=True)
+        wrap.columnconfigure(0, weight=3, uniform="c")
+        wrap.columnconfigure(1, weight=2, uniform="c")
+        wrap.rowconfigure(0, weight=1)
+        left = tk.Frame(wrap, bg=REC_BG)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.cmp_tab = tk.Frame(left, bg="white", highlightthickness=1, highlightbackground="#dfe5ee")
+        self.cmp_tab.pack(fill="x")
+        for c, wgt in enumerate((5, 3, 3, 3)):
+            self.cmp_tab.columnconfigure(c, weight=wgt, uniform="t")
+        tk.Label(left, bg=REC_BG, fg="#65738a", font=(FONT, 10), anchor="w", justify="left", wraplength=640,
+                 text="재입실 포함 누적 인원 · 고유 환자 수·진료 완료 여부는 이 기록으로 확정할 수 없음 · "
+                      "기록 없는 시간은 0으로 보지 않음").pack(fill="x", pady=6)
+        rc = tk.Frame(wrap, bg="white", highlightthickness=1, highlightbackground="#dfe5ee")
+        rc.grid(row=0, column=1, sticky="nsew")
+        self.chart_title = tk.Label(rc, bg="white", font=(FONT, 13, "bold"), anchor="w", padx=14, pady=8)
+        self.chart_title.pack(fill="x")
+        leg = tk.Frame(rc, bg="white", padx=14)
+        leg.pack(fill="x")
+        for col, r in ((C1, "1"), (C2, "2")):
+            tk.Label(leg, text="■", fg=col, bg="white", font=(FONT, 12)).pack(side="left")
+            tk.Label(leg, text=room_label(r) + "   ", bg="white", font=(FONT, 11)).pack(side="left")
+        self.chart = tk.Canvas(rc, bg="white", highlightthickness=0)
+        self.chart.pack(fill="both", expand=True, padx=10, pady=10)
+        self.chart.bind("<Configure>", lambda e: self.draw_chart())
+        self.hours = {}
+
+    def _cell(self, row, col, text, fg="#22324a", bg="white", bold=False, size=12, anchor="e"):
+        tk.Label(self.cmp_tab, text=text, fg=fg, bg=bg, font=(FONT, size, "bold" if bold else "normal"),
+                 anchor=anchor, padx=18, pady=9).grid(row=row, column=col, sticky="nsew")
+
+    def render_cmp(self):
+        if not self.data:
+            return
+        days = [self.day] if self.span.get() == "day" else self.month_days()
+        tot = {r: [0, [0] * len(NAMES), 0, 0] for r in ROOMS}
+        hours = {r: {} for r in ROOMS}
+        both, first, last, known = 0, None, None, False
+        _, ev, _, _ = self.data
+        for day in days:
+            s = self.summary(day)
+            node = ev.get(day) if isinstance(ev.get(day), dict) else {}
+            for r in ROOMS:
+                t, c, am, pm = s[r]
+                tot[r][0] += t
+                tot[r][1] = [x + y for x, y in zip(tot[r][1], c)]
+                tot[r][2] += am
+                tot[r][3] += pm
+                for h, n in hourly_in(node, r).items():
+                    hours[r][h] = hours[r].get(h, 0) + n
+            rng = both_up_range(node)
+            if rng:
+                known = True
+                both += rng[2]
+                first = rng[0] if first is None else min(first, rng[0])
+                last = rng[1] if last is None else max(last, rng[1])
+        for c in self.cmp_tab.winfo_children():
+            c.destroy()
+        hb = "#eef3fa"
+        self._cell(0, 0, "업무", bg=hb, bold=True, anchor="w")
+        self._cell(0, 1, room_label("1"), fg=C1, bg=hb, bold=True)
+        self._cell(0, 2, room_label("2"), fg=C2, bg=hb, bold=True)
+        self._cell(0, 3, "차이 (7−8)", bg=hb, bold=True)
+        a, b = tot["1"], tot["2"]
+        row = 1
+        for i in VISIBLE_TASKS:
+            bg = "white" if row % 2 else "#f8fafd"
+            d = a[1][i] - b[1][i]
+            self._cell(row, 0, NAMES[i], bg=bg, anchor="w")
+            self._cell(row, 1, str(a[1][i]), bg=bg)
+            self._cell(row, 2, str(b[1][i]), bg=bg)
+            self._cell(row, 3, "%+d" % d if d else "0", fg="#2f6fd6" if d >= 0 else "#c0392b", bg=bg)
+            row += 1
+        d = a[0] - b[0]
+        self._cell(row, 0, "누적 입실 인원", bg="#e8eff9", bold=True, size=13, anchor="w")
+        self._cell(row, 1, str(a[0]), bg="#e8eff9", bold=True, size=13)
+        self._cell(row, 2, str(b[0]), bg="#e8eff9", bold=True, size=13)
+        self._cell(row, 3, "%+d" % d if d else "0", fg="#2f6fd6" if d >= 0 else "#c0392b", bg="#e8eff9",
+                   bold=True, size=13)
+        row += 1
+        self._cell(row, 0, "오전 / 오후", fg="#56647b", anchor="w", size=11)
+        self._cell(row, 1, "%d / %d" % (a[2], a[3]), fg="#56647b", size=11)
+        self._cell(row, 2, "%d / %d" % (b[2], b[3]), fg="#56647b", size=11)
+        self._cell(row, 3, "%+d / %+d" % (a[2] - b[2], a[3] - b[3]), fg="#56647b", size=11)
+        row += 1
+        self._cell(row, 0, "두 방 동시 켜짐 시간", fg="#56647b", anchor="w", size=11)
+        if not known:
+            txt = "기록 없음"
+        elif len(days) == 1:
+            txt = "%s ~ %s  (실제 둘 다 켜져 있던 시간 %d시간 %d분)" % (first, last, both // 60, both % 60)
+        else:
+            txt = "합계 %d시간 %d분" % (both // 60, both % 60)
+        tk.Label(self.cmp_tab, text=txt, fg="#22324a", bg="white", font=(FONT, 11), anchor="center",
+                 pady=9).grid(row=row, column=1, columnspan=3, sticky="nsew")
+        self.hours = hours
+        self.chart_title.config(text="시간대별 입실" + (" (선택한 날)" if len(days) == 1 else " (이번 달 합계)"))
+        self.draw_chart()
+
+    def draw_chart(self):
+        cv = self.chart
+        cv.delete("all")
+        hours = self.hours or {}
+        hs = sorted(set(h for r in ROOMS for h in (hours.get(r) or {})))
+        W, H = max(cv.winfo_width(), 200), max(cv.winfo_height(), 200)
+        if not hs:
+            cv.create_text(W // 2, H // 2, text="이 기간에는 입실 기록이 없습니다", fill="#9aa6b8", font=(FONT, 12))
+            return
+        hs = list(range(min(min(hs), 8), max(max(hs), 17) + 1))
+        mx = max(max((hours.get(r) or {}).values() or [0]) for r in ROOMS) or 1
+        left, right, top = 56, 40, 6
+        slot = (H - top - 6) / len(hs)
+        bar = max(4, min(22, slot / 2 - 4))
+        for k, h in enumerate(hs):
+            y0 = top + k * slot
+            cv.create_text(8, y0 + slot / 2, text="%02d시" % h, anchor="w", fill="#56647b", font=(FONT, 11))
+            for j, (r, col) in enumerate((("1", C1), ("2", C2))):
+                n = (hours.get(r) or {}).get(h, 0)
+                y = y0 + slot / 2 - bar - 1 + j * (bar + 2)
+                x1 = left + (W - left - right) * n / mx
+                if n:
+                    cv.create_rectangle(left, y, x1, y + bar, fill=col, outline="")
+                cv.create_text(x1 + 6, y + bar / 2, text=str(n), anchor="w", fill="#56647b", font=(FONT, 10))
+
+    # --- 상세 기록 ---
+    def build_det(self):
+        box = tk.Frame(self.t_det, bg="white", highlightthickness=1, highlightbackground="#dfe5ee")
+        box.pack(fill="both", expand=True)
+        top = tk.Frame(box, bg="white", padx=12, pady=10)
+        top.pack(fill="x")
+        tk.Label(top, text="진료실", bg="white", font=(FONT, 11)).pack(side="left")
+        self.f_room = ttk.Combobox(top, values=["전체", room_label("1"), room_label("2")], state="readonly", width=12)
+        self.f_room.set("전체")
+        self.f_room.pack(side="left", padx=4)
+        tk.Label(top, text="종류", bg="white", font=(FONT, 11)).pack(side="left", padx=(10, 0))
+        self.f_kind = ttk.Combobox(top, values=["전체", "입실", "알림 카운트", "대기 삭제"], state="readonly", width=12)
+        self.f_kind.set("전체")
+        self.f_kind.pack(side="left", padx=4)
+        for cb in (self.f_room, self.f_kind):
+            cb.bind("<<ComboboxSelected>>", lambda e: self.render_det())
+        tk.Button(top, text="↺ 선택 복원", bg="#e3f1e8", font=(FONT, 11, "bold"),
+                  command=lambda: self.act("restore")).pack(side="right")
+        tk.Button(top, text="✕ 선택 취소", bg="#fbe9e9", font=(FONT, 11, "bold"),
+                  command=lambda: self.act("cancel")).pack(side="right", padx=6)
+        tk.Label(top, text="한 줄을 고르고 버튼 (또는 두 번 클릭) · 열 제목을 누르면 정렬", bg="white",
+                 fg="#65738a", font=(FONT, 10)).pack(side="left", padx=14)
+        cols = (("time", "시각", 80), ("first", "최초 배정", 110), ("room", "최종 방", 110), ("kind", "종류", 110),
+                ("task", "업무", 150), ("n", "인원", 60), ("who", "데스크", 100), ("state", "상태", 170))
+        self.det = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", style="Rec.Treeview")
+        for c, t, w in cols:
+            self.det.heading(c, text=t, command=lambda c=c: self.sort_det(c))
+            self.det.column(c, width=w, anchor="center")
+        self.det.tag_configure("off", foreground="#a0a8b5", background="#fbf3f3")
+        self.det.bind("<Double-1>", lambda e: self.act("restore" if (self.det_rows.get(
+            (self.det.selection() or [""])[0]) or {}).get("off") else "cancel"))
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.det.yview)
+        self.det.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 8))
+        self.det.pack(fill="both", expand=True, padx=(12, 0), pady=(0, 10))
+        self.det_rows = {}
+        self.sort_key = ("time", True)
+
+    def det_items(self):
+        _, ev, _, trash = self.data
+        node = ev.get(self.day) if isinstance(ev.get(self.day), dict) else {}
+        out = []
+        for r in ROOMS:
+            for cid, v in (dig(node, "calls", r) or {}).items():
+                if isinstance(v, dict):
+                    tv = v.get("tv") if isinstance(v.get("tv"), dict) else {}
+                    out.append(dict(kind="입실", room=r, first=tv.get("r0") or r, time=str(v.get("time", "")),
+                                    task="", n=ticket_n(v),
+                                    who=v.get("desk", ""), off=bool(v.get("cancelled")),
+                                    state=("✕ 입실 취소 %s" % str(v.get("cancelled_at", ""))[:5]) if v.get("cancelled")
+                                    else "입실", ref=("call", r, cid)))
+            if self.day == today():
+                for tid, v in (trash.get(r) or {}).items():
+                    if isinstance(v, dict) and v.get("d") == self.day:
+                        out.append(dict(kind="대기 삭제", room=r, first=v.get("r0") or r, time=str(v.get("t", "")),
+                                        task="", n=ticket_n(v),
+                                        who=v.get("deleted_by", ""), off=True,
+                                        state="✕ 삭제 %s" % str(v.get("deleted_at", ""))[:5], ref=("trash", r, tid)))
+        for eid, e in (dig(node, "events") or {}).items():
+            if isinstance(e, dict) and e.get("room") in ROOMS:
+                t = e.get("task")
+                out.append(dict(kind="알림 카운트" if e.get("auto") == "msg" else "직접 입력", room=e.get("room"),
+                                first=e.get("room"),
+                                time=str(e.get("time", "")), n=1,
+                                task=NAMES[task_of(t)] if isinstance(t, int) and 0 <= t < len(NAMES) else "?",
+                                who="", off=bool(e.get("cancelled")),
+                                state=("✕ 취소 %s" % str(e.get("cancelled_at", ""))[:5]) if e.get("cancelled")
+                                else "카운트", ref=("event", e.get("room"), eid)))
+        return out
+
+    def render_det(self):
+        if not self.data:
+            return
+        self.det.delete(*self.det.get_children())
+        self.det_rows = {}
+        fr = {"전체": None, room_label("1"): "1", room_label("2"): "2"}.get(self.f_room.get())
+        fk = self.f_kind.get()
+        items = [x for x in self.det_items() if (fr is None or x["room"] == fr)
+                 and (fk == "전체" or x["kind"] == fk or (fk == "알림 카운트" and x["kind"] == "직접 입력"))]
+        key, rev = self.sort_key
+        items.sort(key=lambda x: (str(x.get(key, "")), x["time"]), reverse=rev)
+        for x in items:
+            moved = x.get("first") and x["first"] != x["room"]
+            iid = self.det.insert("", "end", values=(x["time"][:5], room_label(x.get("first") or x["room"]),
+                                                     room_label(x["room"]) + (" ↪" if moved else ""), x["kind"],
+                                                     x["task"], x["n"], x["who"], x["state"]),
+                                  tags=("off",) if x["off"] else ())
+            self.det_rows[iid] = x
+
+    def sort_det(self, col):
+        key, rev = self.sort_key
+        self.sort_key = (col, not rev if key == col else False)
+        self.render_det()
+
+    def act(self, what):
+        sel = self.det.selection()
+        if not sel:
+            messagebox.showinfo("상세 기록", "목록에서 한 줄을 먼저 고르세요.", parent=self.win)
+            return
+        x = self.det_rows.get(sel[0])
+        if not x:
+            return
+        kind, r, key = x["ref"]
+        day = self.day
+        if what == "cancel" and x["off"] or what == "restore" and not x["off"]:
+            messagebox.showinfo("상세 기록", "이미 %s 상태입니다." % ("취소" if x["off"] else "정상"), parent=self.win)
+            return
+        if kind == "trash" and what == "cancel":
+            return
+        label = "%s %s %s" % (x["time"][:5], room_label(r), x["kind"])
+        if not messagebox.askyesno("상세 기록", "%s 을(를) %s할까요?" % (label, "취소" if what == "cancel" else "복원"),
+                                   parent=self.win):
+            return
+        db = self.db
+
+        def job():
+            if kind == "call":
+                path = "days/%s/calls/%s/%s" % (day, r, key)
+                v = db.get(path)
+                if not isinstance(v, dict):
+                    return
+                p = {}
+                if what == "cancel":   # 입실 취소 → 인원에서 빠지고, 오늘이면 그 건만 대기로 되돌림
+                    p[path] = dict(v, cancelled=True, cancelled_at=now_hms())
+                    if day == today() and v.get("tid") and isinstance(v.get("tv"), dict):
+                        p["live/rooms/%s/queue/%s" % (r, v["tid"])] = v["tv"]
+                else:
+                    v = dict(v)
+                    v.pop("cancelled", None)
+                    v.pop("cancelled_at", None)
+                    p[path] = v
+                    if day == today() and v.get("tid"):
+                        p["live/rooms/%s/queue/%s" % (r, v["tid"])] = None
+                db.patch("", p)
+            elif kind == "event":
+                path = "days/%s/events/%s" % (day, key)
+                v = db.get(path)
+                if isinstance(v, dict):
+                    v = dict(v)
+                    if what == "cancel":
+                        v.update(cancelled=True, cancelled_at=now_hms())
+                    else:
+                        v.pop("cancelled", None)
+                        v.pop("cancelled_at", None)
+                    db.put(path, v)
+            elif kind == "trash":   # 지운 대기 되살리기
+                v = db.get("live/rooms/%s/trash/%s" % (r, key))
+                if isinstance(v, dict):
+                    v = {k: x_ for k, x_ in v.items() if k not in ("deleted_at", "deleted_by")}
+                    db.patch("", {"live/rooms/%s/queue/%s" % (r, key): v,
+                                  "live/rooms/%s/trash/%s" % (r, key): None})
+            return True
+
+        self.runner.submit(job, lambda _: self.load(), lambda e: messagebox.showerror("상세 기록", str(e), parent=self.win))
+
+    def export(self):
+        if not self.data:
+            return
+        import csv
+        target = filedialog.asksaveasfilename(parent=self.win, defaultextension=".csv",
+                                              initialfile="진료기록_%s.csv" % self.data[0],
+                                              filetypes=[("CSV", "*.csv")])
+        if not target:
+            return
+        with open(target, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["날짜", "진료실", "누적 입실 인원", "오전", "오후"] + [NAMES[i] for i in VISIBLE_TASKS])
+            for day in self.month_days():
+                s = self.summary(day)
+                for r in ROOMS:
+                    t, c, am, pm = s[r]
+                    w.writerow([day, room_label(r), t, am, pm] + [c[i] for i in VISIBLE_TASKS])
+        messagebox.showinfo("저장 완료", "CSV 파일을 저장했습니다.", parent=self.win)
 
 
 class StatsWindow:
@@ -15464,7 +16046,7 @@ class DeskApp:
         self.w["title"] = tk.Label(top, text="데스크", bg=BG, font=(FONT, 15, "bold"), fg="#18263b")
         self.w["title"].pack(side="left")
         tk.Button(top, text="⚙", relief="flat", bg="#e8eef9", command=self.settings).pack(side="right")
-        tk.Button(top, text="📊 통계", relief="flat", bg="#e8eef9", command=self.stats).pack(side="right", padx=6)
+        tk.Button(top, text="📊 기록", relief="flat", bg="#e8eef9", command=self.stats).pack(side="right", padx=6)
         self.w["status"] = tk.Label(f, bg=BG, anchor="w", font=(FONT, 9), padx=4)
         self.w["status"].pack(fill="x", pady=(2, 6))
 
@@ -15514,8 +16096,7 @@ class DeskApp:
 
             big = stat_card(0, "현재 대기 환자", "#e3edff", "#2457b5", "#1d62b2", 20)
             done = stat_card(1, "오늘 진료 완료", "#e1f4e8", "#21804c", "#21804c", 16)
-            waitinfo = tk.Frame(box, bg="#eaf2fc")   # 대기 순서 (접수한 업무를 순서대로 칩으로 표시)
-            # (대기 순서 칸은 화면에 안 보임 — 업무 분류 없이 명수만 등록하므로)
+            waitinfo = tk.Frame(box, bg="#eaf2fc")   # 대기 순서 (끌어서 순서·옆방 이동, ✕ 삭제)
             waitinfo.columnconfigure(0, weight=1, uniform="q")
             waitinfo.columnconfigure(1, weight=1, uniform="q")
             call = tk.Label(box, bg="#eaf2fc", fg="#56647b", font=(FONT, 9), anchor="w",
@@ -15538,13 +16119,24 @@ class DeskApp:
                 fg="#a94848", bg="#fbe9e9")
             for c in range(6):
                 grid.columnconfigure(c, weight=1, uniform="t")
+            waitinfo.pack(fill="x", pady=(4, 0))   # 대기 순서는 대기 등록 버튼 아래
 
             ack = RoundButton(box, text="✔ 호출 확인 (환자 들여보냄)", bg="#ffd2a8", fg="#7a3d00",
                               font=(FONT, 12, "bold"), height=46, command=lambda r=r: self.ack(r))
             mb = tk.Frame(box, bg="#eaf2fc")
             mb.pack(fill="x", pady=(6, 0))
-            tk.Label(mb, text="진료실 알림 (과장님께 팝업, 확인하면 카운트)", bg="#eaf2fc", fg="#65738a",
-                     font=(FONT, 8)).pack(anchor="w")
+            mhead = tk.Frame(mb, bg="#eaf2fc")
+            mhead.pack(fill="x", pady=(2, 3))
+            tk.Label(mhead, text="📣 진료실 알림", bg="#ffeab5", fg="#6b4a00", font=(FONT, 12, "bold"),
+                     padx=8, pady=2).pack(side="left")
+            two = tk.BooleanVar(master=self.root, value=False)   # 2인 함께 (다음 알림 1번만)
+            self.two = getattr(self, "two", {})
+            self.two[r] = two
+            twob = tk.Checkbutton(mhead, text=" 2인 함께", variable=two, bg="white", fg="#3e2d8c",
+                                  selectcolor="#e4ddfb", activebackground="#efeafd", font=(FONT, 12, "bold"),
+                                  relief="ridge", bd=2, padx=8, pady=1, cursor="hand2",
+                                  command=lambda r=r: self.render())
+            twob.pack(side="right")
             mbr = tk.Frame(mb, bg="#eaf2fc")
             mbr.pack(fill="x")
             if self.cfg.get("msg_buttons") in (OLD_MSG_BUTTONS, ["폐암사후", "종검상담", "예방접종 예진"]):   # 예전 기본 알림 버튼 → 새 기본값
@@ -15569,6 +16161,10 @@ class DeskApp:
             tl.pack(fill="x", pady=(8, 0))
             count = tk.Label(tl, bg="#eaf2fc", font=(FONT, 9, "bold"), anchor="w")
             count.pack(fill="x")
+            logl = tk.Label(tl, text="🕘 오늘 기록", bg="#eaf2fc", fg="#c0641a", font=(FONT, 10, "bold"),
+                            anchor="w", cursor="hand2")
+            logl.pack(fill="x", pady=(2, 0))
+            logl.bind("<Button-1>", lambda e: self.stats(tab=3))
             # (업무별 상세 목록은 화면에 안 보임 — 진료 카운트만 표시)
             rows = []
             for i, name in enumerate(NAMES):
@@ -15578,7 +16174,7 @@ class DeskApp:
                 rows.append(lab)
             self.w[r] = {"box": box, "own": own, "big": big, "done": done, "brow": brow, "call": call,
                          "ack": ack, "head": head, "btns": btns, "tl": tl, "rows": rows, "count": count, "grid": grid,
-                         "mb": mb, "mbr": mbr, "msginfo": msginfo, "mrow2": mrow2, "msgcancel": msgcancel, "waitinfo": waitinfo}
+                         "mb": mb, "mbr": mbr, "mhead": mhead, "twob": twob, "msginfo": msginfo, "mrow2": mrow2, "msgcancel": msgcancel, "waitinfo": waitinfo}
 
         bottom = tk.Frame(f, bg=BG)
         bottom.pack(fill="x", side="bottom")
@@ -15626,7 +16222,7 @@ class DeskApp:
         for r in ROOMS:
             w = self.w[r]
             node = dig(self.live, "rooms", r) or {}
-            waiting = len(tickets_today(node))
+            waiting = waiting_people(node)
             counts = [a + b for a, b in zip(task_counts(self.events, r),
                                             legacy_counts(getattr(self, "legacy", {}).get(r)))]
             patients = len(done_ids(self.events, r)) + sum(counts)
@@ -15652,16 +16248,18 @@ class DeskApp:
             for tid in order[:8]:
                 v = q.get(tid) or {}
                 k = ticket_task(v)
-                items.append((TASK_SHORT[k] if k is not None else "대기", str(v.get("t", ""))[:5]))
-            sig = (tuple(items), len(order))
+                items.append((TASK_SHORT[k] if k is not None else "대기", str(v.get("t", ""))[:5], ticket_n(v)))
+            qbg = "#ffe2c4" if r in self.unacked else "#eaf2fc"
+            w["waitinfo"].config(bg=qbg)
+            sig = (tuple(items), len(order), qbg)
             if w.get("qsig") != sig:   # 바뀌었을 때만 다시 그림
                 w["qsig"] = sig
                 for c in w["waitinfo"].winfo_children():
                     c.destroy()
                 if items:
-                    tk.Label(w["waitinfo"], text="대기 순서", bg="#eaf2fc", fg="#2457b5",
+                    tk.Label(w["waitinfo"], text="대기 순서", bg=qbg, fg="#2457b5",
                              font=(FONT, 9, "bold"), anchor="w").grid(row=0, column=0, columnspan=2, sticky="w")
-                    for n_, (name, tm) in enumerate(items):
+                    for n_, (name, tm, pn) in enumerate(items):
                         first = n_ == 0
                         chip = RoundCard(w["waitinfo"], bg="#fff1e6" if first else "white",
                                          border="#f4b183" if first else "#c9d6ea", radius=10, pad=4)
@@ -15672,6 +16270,9 @@ class DeskApp:
                                  font=(FONT, 9, "bold"), width=2).pack(side="left")
                         tk.Label(inner, text=name, bg=inner["bg"], fg="#1f2f48",
                                  font=(FONT, 11, "bold")).pack(side="left", padx=(6, 0))
+                        if pn == 2:
+                            tk.Label(inner, text="2인", bg="#d9cff7", fg="#3e2d8c",
+                                     font=(FONT, 9, "bold"), padx=3).pack(side="left", padx=(4, 0))
                         x = tk.Label(inner, text="✕", bg=inner["bg"], fg="#b05050", font=(FONT, 10, "bold"),
                                      cursor="hand2", padx=2)
                         x.pack(side="right", padx=(4, 0))
@@ -15699,9 +16300,14 @@ class DeskApp:
             call = node.get("call") if isinstance(node.get("call"), dict) else None
             if call and call.get("d") == today():
                 mins = self.minutes_since(call.get("time", ""))
-                txt = "마지막 호출 %s" % call.get("time", "")[:5] + (" (%d분 전)" % mins if mins is not None else "")
+                txt = ("다시 알림 %s" if call.get("notice") else "마지막 호출 %s") % call.get("time", "")[:5] + (" (%d분 전)" % mins if mins is not None else "")
             else:
                 txt = "오늘 호출 없음"
+            lr = node.get("lastreg") if isinstance(node.get("lastreg"), dict) else None
+            if lr and lr.get("d") == today():
+                txt += "\n마지막 대기 등록 %s (%s)" % (str(lr.get("t", ""))[:5],
+                                                     ("%s에서 이동해 옴" % room_label(lr["from"])) if lr.get("from")
+                                                     else lr.get("desk", "데스크"))
             ows = self.owners(r)
             if ows:
                 mine_ = ows[0][1] == "나"
@@ -15724,7 +16330,9 @@ class DeskApp:
             else:
                 w["msginfo"].config(text="")
                 w["msgcancel"].pack_forget()
-            for key in ("box", "btns", "grid", "tl", "brow", "call", "mb", "mbr", "mrow2", "msginfo", "waitinfo"):
+            w["twob"].config(bg="#e4ddfb" if self.two[r].get() else "white")
+            for key in ("box", "btns", "grid", "tl", "brow", "call", "mb", "mbr", "mhead", "mrow2", "msginfo",
+                        "waitinfo"):
                 w[key].config(bg=color)
             for child in list(w["tl"].winfo_children())[:2]:
                 child.config(bg=color)
@@ -15735,6 +16343,7 @@ class DeskApp:
                              ("\n" + note if note else ""),
                              fg="#bd4429" if (alert or note.startswith("⚠")) else "#56647b")
             if alert:
+                w["ack"].config(text="✔ 다시 알림 확인" if call and call.get("notice") else "✔ 호출 확인 (환자 들여보냄)")
                 w["ack"].pack(fill="x", pady=(5, 0), after=w["btns"])
             else:
                 w["ack"].pack_forget()
@@ -15791,7 +16400,7 @@ class DeskApp:
     def heartbeat(self):
         if self.db:
             body = {"name": self.cfg.get("name", "데스크"), "seen": {".sv": "timestamp"},
-                    "rooms": {r: True for r in self.my_rooms()} or None}
+                    "rooms": {r: True for r in self.my_rooms()} or None, "ver": BUILD_VERSION[:7]}
             db, did = self.db, self.cfg["id"]
             self.runner.submit(lambda: db.put("live/desks/" + did, body))
         self.root.after(5000, self.heartbeat)
@@ -15803,6 +16412,9 @@ class DeskApp:
             for k, v in (dig(self.live, "rooms", r, "queue") or {}).items():
                 if not isinstance(v, dict) or v.get("d") != d:
                     patch["live/rooms/%s/queue/%s" % (r, k)] = None
+            for k, v in (dig(self.live, "rooms", r, "trash") or {}).items():
+                if not isinstance(v, dict) or v.get("d") != d:
+                    patch["live/rooms/%s/trash/%s" % (r, k)] = None
         if patch:
             self.db.patch("", patch)
 
@@ -15821,13 +16433,16 @@ class DeskApp:
         if not self.need_db():
             return
         tid = new_id()
-        val = {"t": now_hms(), "d": today()}
+        val = {"t": now_hms(), "d": today(), "r0": r}   # r0 = 처음 등록한 진료실 (옆방으로 옮겨도 남음)
         if task is not None:
             val["k"] = task
+        lr = {"t": val["t"], "d": val["d"], "desk": self.cfg.get("name", "데스크")}
         self.live = mirror_apply(self.live, "put", "/rooms/%s/queue/%s" % (r, tid), val)
+        self.live = mirror_apply(self.live, "put", "/rooms/%s/lastreg" % r, lr)
         self.render()
         db = self.db
-        self.runner.submit(lambda: db.put("live/rooms/%s/queue/%s" % (r, tid), val), fail=self.fail)
+        self.runner.submit(lambda: db.patch("", {"live/rooms/%s/queue/%s" % (r, tid): val,
+                                                 "live/rooms/%s/lastreg" % r: lr}), fail=self.fail)
 
     def remove(self, r):
         if not self.need_db():
@@ -15938,7 +16553,7 @@ class DeskApp:
             val = dict(v if t == tid else q[t])
             val["o"] = base + n * 1000
             writes[(dst, t)] = val
-        self._write_queue(writes)
+        self._write_queue(writes, moved=(src, dst) if src != dst else None)
         k = ticket_task(v)
         self.set_status("%s → %s %d번째" % (TASK_SHORT[k] if k is not None else "대기", room_label(dst), index + 1),
                         "#21804c")
@@ -15946,13 +16561,18 @@ class DeskApp:
     def _queue(self, r):
         return dig(self.live, "rooms", r, "queue") or {}
 
-    def _write_queue(self, writes):
-        """writes: {(room, tid): 값 또는 None} → 화면 먼저 바꾸고 서버에 한 번에 저장"""
-        for (r, tid), v in writes.items():
-            self.live = mirror_apply(self.live, "put", "/rooms/%s/queue/%s" % (r, tid), v)
+    def _write_queue(self, writes, moved=None, extra=None):
+        """writes: {(room, tid): 값 또는 None} → 화면 먼저 바꾸고 서버에 한 번에 저장
+        moved=(원래 방, 옮긴 방) 이면 옮긴 방의 '마지막 대기 등록'에 '이동해 옴' 표시"""
+        patch = {"live/rooms/%s/queue/%s" % (r, tid): v for (r, tid), v in writes.items()}
+        if moved:
+            patch["live/rooms/%s/lastreg" % moved[1]] = {"t": now_hms(), "d": today(), "from": moved[0],
+                                                         "desk": self.cfg.get("name", "데스크")}
+        patch.update(extra or {})
+        for p, v in patch.items():
+            self.live = mirror_apply(self.live, "put", "/" + p[len("live/"):], v)
         self.render()
         db = self.db
-        patch = {"live/rooms/%s/queue/%s" % (r, tid): v for (r, tid), v in writes.items()}
         self.runner.submit(lambda: db.patch("", patch), fail=self.fail)
 
     def move_ticket(self, r, tid, other, where):
@@ -15978,7 +16598,7 @@ class DeskApp:
                     v["o"] = orders[-1] + 1
                 else:
                     v["o"] = (orders[pos - 1] + orders[pos]) / 2
-        self._write_queue({(r, tid): None, (other, tid): v})
+        self._write_queue({(r, tid): None, (other, tid): v}, moved=(r, other))
         self.set_status("%s 환자를 %s로 옮겼습니다" % (TASK_SHORT[ticket_task(v)] if ticket_task(v) is not None
                                                      else "대기", room_label(other)), "#21804c")
 
@@ -16007,8 +16627,11 @@ class DeskApp:
             self._write_queue({(r, tid): dict(v, k=k)})
 
     def drop_ticket(self, r, tid):
-        if isinstance(self._queue(r).get(tid), dict):
-            self._write_queue({(r, tid): None})
+        """대기 한 건 삭제 → 지운 건은 '오늘 기록'에서 되살릴 수 있게 보관"""
+        v = self._queue(r).get(tid)
+        if isinstance(v, dict):
+            kept = dict(v, deleted_at=now_hms(), deleted_by=self.cfg.get("name", "데스크"))
+            self._write_queue({(r, tid): None}, extra={"live/rooms/%s/trash/%s" % (r, tid): kept})
 
     def claim_free_rooms(self):
         """(이전 방식 호환용 — 담당은 각 데스크가 독립적으로 고름)"""
@@ -16074,7 +16697,7 @@ class DeskApp:
                 self.render()
                 continue
             self.notes[r] = ""
-            again = bool(call.get("repeat"))
+            again = "notice" if call.get("notice") else bool(call.get("repeat"))
             go, unowned = self.should_alert(r)
             if go:
                 self.alert(r, call.get("time", ""), unowned, again)
@@ -16094,10 +16717,26 @@ class DeskApp:
         self.last_msg_sent = last
         val = {"id": new_id(), "label": label, "text": msg_text(label), "time": now_hms(),
                "d": today(), "from": self.cfg.get("name", "데스크")}
-        self.live = mirror_apply(self.live, "put", "/rooms/%s/msg" % r, val)
+        patch = {"live/rooms/%s/msg" % r: val}
+        two = getattr(self, "two", {}).get(r)
+        if two is not None and two.get():
+            # 2인 함께: 팝업 1번, 확인하면 그 업무 +2, 맨 앞 대기 2건을 한 팀(2인)으로 묶음
+            val["n"] = 2
+            val["text"] = val["text"].replace(" 대기중입니다", " 2인 대기중입니다 (두 분 함께)")
+            q = self._queue(r)
+            ids = [t for t in tickets_today(dig(self.live, "rooms", r)) if isinstance(q.get(t), dict)]
+            if ids:
+                team = dict(q[ids[0]], n=2)
+                if len(ids) > 1 and ticket_n(q[ids[1]]) == 1 and ticket_n(q[ids[0]]) == 1:
+                    team["with"] = ids[1]
+                    patch["live/rooms/%s/queue/%s" % (r, ids[1])] = None
+                patch["live/rooms/%s/queue/%s" % (r, ids[0])] = team
+            two.set(False)   # 보낸 뒤 자동 해제
+        for p, v in patch.items():
+            self.live = mirror_apply(self.live, "put", "/" + p[len("live/"):], v)
         self.render()
         db = self.db
-        self.runner.submit(lambda: db.put("live/rooms/%s/msg" % r, val), fail=self.fail)
+        self.runner.submit(lambda: db.patch("", patch), fail=self.fail)
 
     def cancel_msg(self, r):
         """잘못 보낸 진료실 알림 취소 → 진료실 팝업이 닫힘"""
@@ -16110,10 +16749,11 @@ class DeskApp:
         writes = {"live/rooms/%s/msg/cancelled" % r: True}
 
         def job():
-            if m.get("acked") and mid:   # 이미 확인해서 카운트됐으면 그 카운트도 취소 표시
-                ev = db.get("days/%s/events/msg%s" % (day, mid))
-                if isinstance(ev, dict) and not ev.get("cancelled"):
-                    writes["days/%s/events/msg%s" % (day, mid)] = dict(ev, cancelled=True, cancelled_at=now_hms())
+            if m.get("acked") and mid:   # 이미 확인해서 카운트됐으면 그 카운트도 취소 표시 (2인이면 2건)
+                for k in ("msg%s" % mid, "msg%sb" % mid):
+                    ev = db.get("days/%s/events/%s" % (day, k))
+                    if isinstance(ev, dict) and not ev.get("cancelled"):
+                        writes["days/%s/events/%s" % (day, k)] = dict(ev, cancelled=True, cancelled_at=now_hms())
             db.patch("", writes)
         self.runner.submit(job, fail=self.fail)
 
@@ -16227,8 +16867,18 @@ class DeskApp:
         p.configure(bg="#fff0df")
         tk.Label(p, text="🔔 " + room_label(r), font=(FONT, 22, "bold"), bg="#fff0df",
                  fg="#a83725").pack(pady=(18, 0))
-        tk.Label(p, text="🔁 다시 호출 — 환자 모셔주세요" if again else "다음 환자 모셔주세요",
+        if again == "notice":
+            head = "🔁 다시 알림 — 아까 호출한 환자 모셔주세요"
+            sub = "인원 변화 없음"
+        else:
+            head = "🔁 다시 호출 — 환자 모셔주세요" if again else "다음 환자 모셔주세요"
+            ids = tickets_today(dig(self.live, "rooms", r))
+            q = self._queue(r)
+            sub = "2인 함께" if ids and ticket_n(q.get(ids[0])) == 2 else ""
+        tk.Label(p, text=head + (" — " + sub if sub and again != "notice" else ""),
                  font=(FONT, 15, "bold"), bg="#fff0df", fg="#a83725").pack()
+        if again == "notice":
+            tk.Label(p, text=sub, font=(FONT, 11, "bold"), bg="#fff0df", fg="#7a5a3a").pack()
         tk.Label(p, text="호출 %s%s" % (when, "  (담당 데스크 없음)" if unowned else ""),
                  font=(FONT, 10), bg="#fff0df").pack(pady=(4, 6))
         tk.Button(p, text="확인", width=14, font=(FONT, 11, "bold"), bg="#ffcf9e",
@@ -16240,8 +16890,15 @@ class DeskApp:
         was = r in self.unacked
         self.unacked.discard(r)
         call = dig(self.live, "rooms", r, "call")
-        if was and not remote and self.db and isinstance(call, dict) and not call.get("acked"):
-            # 환자를 들여보냄 → 대기 −1, 진료실·다른 데스크에 '확인' 알림
+        if was and not remote and self.db and isinstance(call, dict) and not call.get("acked") \
+                and call.get("notice"):
+            # 다시 알림: 확인만 표시 (대기·카운트 변화 없음)
+            name = self.cfg.get("name", "데스크")
+            db = self.db
+            self.live = mirror_apply(self.live, "put", "/rooms/%s/call/acked" % r, name)
+            self.runner.submit(lambda: db.put("live/rooms/%s/call/acked" % r, name), fail=self.fail)
+        elif was and not remote and self.db and isinstance(call, dict) and not call.get("acked"):
+            # 환자를 들여보냄 → 대기 −1(2인이면 −2), 진료실·다른 데스크에 '확인' 알림
             name = self.cfg.get("name", "데스크")
             db = self.db
             self.live = mirror_apply(self.live, "put", "/rooms/%s/call/acked" % r, name)
@@ -16282,10 +16939,10 @@ class DeskApp:
             return
         TaskDetail(self.root, self.db, self.runner, r, i, self.top_var.get())
 
-    def stats(self):
+    def stats(self, tab=1):
         if not self.need_db():
             return
-        StatsWindow(self.root, self.db, self.runner, ROOMS, self.top_var.get())
+        RecordWindow(self.root, self.db, self.runner, self.top_var.get(), tab)
 
     def settings(self):
         win = tk.Toplevel(self.root)

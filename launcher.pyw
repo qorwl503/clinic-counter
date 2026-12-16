@@ -17,8 +17,12 @@ FONT = "Malgun Gothic"
 
 HERE = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 NAME = Path(sys.executable if getattr(sys, "frozen", False) else sys.argv[0]).stem
-MODE = os.environ.get("CLINIC_MODE") or ("room" if ("진료실" in NAME or "room" in NAME.lower()) else "desk")
-APP = HERE / "app"
+FORCED_MODE = ""   # 예전 한 파일짜리 프로그램을 바꿔 줄 때 CI가 "desk"/"room"으로 채움
+MODE = (os.environ.get("CLINIC_MODE") or FORCED_MODE or
+        ("room" if ("진료실" in NAME or "room" in NAME.lower()) else "desk"))
+# 설치형(옆에 _internal 폴더가 있음)이면 app 폴더, 예전 한 파일짜리 자리에서 실행되면 별도 폴더에 받음
+ONEFILE = getattr(sys, "frozen", False) and not (HERE / "_internal").is_dir()
+APP = HERE / ("진료카운터_app" if ONEFILE else "app")
 
 
 def current():
@@ -126,7 +130,8 @@ def launch():
     if os.environ.get("CLINIC_LAUNCHER_DRYRUN"):
         print("LAUNCH", exe)
         return True
-    subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True,
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")   # 실행기 임시 폴더 설정을 넘기지 않음
+    subprocess.Popen([str(exe)], cwd=str(exe.parent), close_fds=True, env=env,
                      creationflags=0x00000008 | 0x00000200)   # DETACHED_PROCESS | NEW_PROCESS_GROUP
     return True
 
@@ -146,7 +151,28 @@ def hide_internals():
         pass
 
 
+def remove_old_onefile():
+    """예전 한 파일짜리 프로그램이 스스로 바꿀 때 남긴 '*.exe.old' 정리"""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        old = Path(sys.executable).with_name(Path(sys.executable).name + ".old")
+        if old.exists():
+            old.unlink()
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
+    remove_old_onefile()
     hide_internals()
-    check_update(show=not os.environ.get("CLINIC_LAUNCHER_DRYRUN"))
+    updated = check_update(show=not os.environ.get("CLINIC_LAUNCHER_DRYRUN"))
+    if not current() and not updated:   # 처음 받는 중 실패(인터넷 등) → 잠시 뒤 한 번 더
+        g = APP / "update_try.json"
+        try:
+            g.unlink()
+        except OSError:
+            pass
+        time.sleep(3)
+        check_update(show=not os.environ.get("CLINIC_LAUNCHER_DRYRUN"))
     launch()

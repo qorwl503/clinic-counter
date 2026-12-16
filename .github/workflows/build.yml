@@ -29,6 +29,12 @@ jobs:
               if (Test-Path "$d/$s") { Remove-Item "$d/$s" -Recurse -Force }
             }
           }
+          # 예전 한 파일짜리 프로그램(11/4 오전판)이 스스로 바꿔 끼울 실행기 (켜면 새 버전을 받아 실행)
+          foreach ($m in @("desk", "room")) {
+            (Get-Content launcher.pyw -Raw -Encoding UTF8) -replace 'FORCED_MODE = ""', "FORCED_MODE = `"$m`"" | Set-Content "boot_$m.pyw" -Encoding UTF8
+            pyinstaller --noconfirm --onefile --noconsole --name "boot_$m" "boot_$m.pyw"
+            if ((Get-Item "dist/boot_$m.exe").Length -lt 1000000) { throw "bootstrap too small" }
+          }
           New-Item -ItemType Directory -Force "app_pkg/$v" | Out-Null
           Copy-Item dist/desk "app_pkg/$v/desk" -Recurse
           Copy-Item dist/room "app_pkg/$v/room" -Recurse
@@ -59,6 +65,10 @@ jobs:
           Copy-Item "사용방법.txt" "$root/"
           Compress-Archive -Path $root -DestinationPath out/install.zip
           Set-Content out/version.txt $v -NoNewline -Encoding ASCII
+          foreach ($m in @("desk", "room")) {
+            Copy-Item "dist/boot_$m.exe" "out/$m-$v.exe"
+            Copy-Item "dist/boot_$m.exe" "out/$m.exe"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: 진료카운터
@@ -71,6 +81,7 @@ jobs:
           git checkout --orphan build
           git rm -rf --cached . | Out-Null
           Copy-Item out/* . -Force
-          git add install.zip "app-$env:GITHUB_SHA.zip" version.txt
+          $v = $env:GITHUB_SHA
+          git add install.zip "app-$v.zip" version.txt "desk-$v.exe" "room-$v.exe" desk.exe room.exe
           git commit -m "build $env:GITHUB_SHA"
           git push -f origin build
