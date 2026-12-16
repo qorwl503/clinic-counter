@@ -992,18 +992,19 @@ class RecordWindow:
         self.span_box = ttk.Combobox(sp, state="readonly", width=20, font=(FONT, 11))
         self.span_box.pack(side="left")
         self.span_box.bind("<<ComboboxSelected>>", lambda e: (
-            self.span.set("day" if self.span_box.current() == 0 else "month"), self.render_cmp()))
+            self.span.set("day" if self.span_box.current() == 0 else "month"), self.render_cmp(), self.render_task()))
         self.daylab = tk.Label(self.win, font=(FONT, 11, "bold"), fg="#1d62b2", bg=REC_BG, anchor="w", padx=18)
         self.daylab.pack(fill="x")
         self.status = tk.Label(self.win, fg="#56647b", font=(FONT, 10), bg=REC_BG, anchor="w", padx=18)
         self.status.pack(fill="x")
         body = tk.Frame(self.win, bg=REC_BG, padx=16, pady=6)
         body.pack(fill="both", expand=True)
-        self.nb = _Tabs(tabbar, body, ["달력", "진료실 비교", "상세 기록"])
-        self.t_cal, self.t_cmp, self.t_det = self.nb.frames
+        self.nb = _Tabs(tabbar, body, ["달력", "진료실 비교", "업무별", "상세 기록"])
+        self.t_cal, self.t_cmp, self.t_task, self.t_det = self.nb.frames
         self.build_cmp()
+        self.build_task()
         self.build_det()
-        self.nb.select(max(0, min(2, int(tab) - 1)))   # 1 달력 · 2 진료실 비교 · 3 상세 기록
+        self.nb.select({1: 0, 2: 1, 3: 3, 4: 2}.get(int(tab), 0))   # 1 달력 · 2 진료실 비교 · 3 상세 기록 · 4 업무별
         self.load()
 
     # --- 공통 ---
@@ -1022,8 +1023,11 @@ class RecordWindow:
         self.title.config(text="%d년 %d월" % (self.month.year, self.month.month))
         self.status.config(text="불러오는 중…")
 
+        m = self.month.month - 3
+        since = "%04d-%02d-01" % (self.month.year + (m - 1) // 12, (m - 1) % 12 + 1)   # '마지막' 찾기용 3달 전부터
+
         def fetch():
-            ev = self.db.get("days", {"orderBy": '"$key"', "startAt": '"%s-01"' % ym,
+            ev = self.db.get("days", {"orderBy": '"$key"', "startAt": '"%s"' % since,
                                       "endAt": '"%s-31"' % ym}) or {}
             legacy = {r: self.db.get("legacy/" + r) or {} for r in ROOMS}
             trash = {r: self.db.get("live/rooms/%s/trash" % r) or {} for r in ROOMS}
@@ -1047,7 +1051,7 @@ class RecordWindow:
 
     def month_days(self):
         _, ev, legacy, _ = self.data
-        ds = set(k for k in ev if isinstance(ev.get(k), dict))
+        ds = set(k for k in ev if isinstance(ev.get(k), dict) and str(k).startswith(self.data[0]))
         for r in ROOMS:
             ds |= set(k for k in (legacy.get(r) or {}) if str(k).startswith(self.data[0]))
         return sorted(ds)
@@ -1064,6 +1068,7 @@ class RecordWindow:
         self.span_box.current(0 if self.span.get() == "day" else 1)
         self.render_cal()
         self.render_cmp()
+        self.render_task()
         self.render_det()
 
     def pick_day(self, day, tab=1):
@@ -1233,6 +1238,120 @@ class RecordWindow:
                 if n:
                     cv.create_rectangle(left, y, x1, y + bar, fill=col, outline="")
                 cv.create_text(x1 + 6, y + bar / 2, text=str(n), anchor="w", fill="#56647b", font=(FONT, 10))
+
+    # --- 업무별 ---
+    def task_records(self, task, days):
+        """업무 하나의 기록 목록 [(날짜, 시각, 진료실, 인원, 데스크, 비고)] (취소 제외)"""
+        _, ev, legacy, _ = self.data
+        out = []
+        for day in days:
+            node = ev.get(day) if isinstance(ev.get(day), dict) else {}
+            for e in live_events(node).values():
+                if isinstance(e, dict) and task_of(e.get("task")) == task and e.get("room") in ROOMS:
+                    out.append((day, str(e.get("time", "")), e.get("room"), 1, e.get("desk") or "",
+                                "2인" if e.get("team") else ("직접 입력" if e.get("auto") != "msg" else "")))
+            for r in ROOMS:   # 이전 버전 기록 (시각 없음)
+                lv = (legacy.get(r) or {}).get(day)
+                c = legacy_counts(legacy_apply({}, "put", "/", lv))[task] if lv else 0
+                if c:
+                    out.append((day, "", r, c, "", "이전 버전"))
+        out.sort()
+        return out
+
+    def build_task(self):
+        wrap = tk.Frame(self.t_task, bg=REC_BG)
+        wrap.pack(fill="both", expand=True)
+        top = tk.Frame(wrap, bg="white", highlightthickness=1, highlightbackground="#dfe5ee")
+        top.pack(fill="x")
+        cols = (("task", "업무", 170, "w"), ("a", room_label("1"), 110, "e"), ("b", room_label("2"), 110, "e"),
+                ("sum", "합계", 90, "e"), ("last", "마지막", 330, "w"), ("next", "다음 차례", 200, "w"))
+        self.tk_tree = ttk.Treeview(top, columns=[c[0] for c in cols], show="headings", style="Rec.Treeview",
+                                    height=len(VISIBLE_TASKS), selectmode="browse")
+        for c, t, w, anc in cols:
+            self.tk_tree.heading(c, text=t)
+            self.tk_tree.column(c, width=w, anchor=anc)
+        self.tk_tree.pack(fill="x", padx=10, pady=10)
+        self.tk_tree.bind("<<TreeviewSelect>>", lambda e: self.render_task_list())
+        self.tk_head = tk.Label(wrap, bg=REC_BG, font=(FONT, 12, "bold"), anchor="w", pady=8)
+        self.tk_head.pack(fill="x")
+        box = tk.Frame(wrap, bg="white", highlightthickness=1, highlightbackground="#dfe5ee")
+        box.pack(fill="both", expand=True)
+        cols2 = (("day", "날짜", 140), ("time", "시각", 90), ("room", "진료실", 130), ("n", "인원", 70),
+                 ("desk", "알림 보낸 데스크", 150), ("note", "비고", 140))
+        self.tk_list = ttk.Treeview(box, columns=[c[0] for c in cols2], show="headings", style="Rec.Treeview")
+        for c, t, w in cols2:
+            self.tk_list.heading(c, text=t)
+            self.tk_list.column(c, width=w, anchor="center")
+        self.tk_list.tag_configure("r1", foreground=C1)
+        self.tk_list.tag_configure("r2", foreground=C2)
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.tk_list.yview)
+        self.tk_list.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 8), pady=10)
+        self.tk_list.pack(fill="both", expand=True, padx=(10, 0), pady=10)
+        self.tk_sel = 3   # 처음엔 폐암사후
+
+    def _period_days(self):
+        return [self.day] if self.span.get() == "day" else self.month_days()
+
+    def render_task(self):
+        if not self.data:
+            return
+        _, ev, legacy, _ = self.data
+        days = self._period_days()
+        all_days = sorted(set(k for k in ev if isinstance(ev.get(k), dict) and k <= self.day) |
+                          set(k for r in ROOMS for k in (legacy.get(r) or {}) if str(k) <= self.day))
+        tot = {r: [0] * len(NAMES) for r in ROOMS}
+        for day in days:
+            s = self.summary(day)
+            for r in ROOMS:
+                tot[r] = [x + y for x, y in zip(tot[r], s[r][1])]
+        self.tk_tree.delete(*self.tk_tree.get_children())
+        for i in VISIBLE_TASKS:
+            a, b = tot["1"][i], tot["2"][i]
+            if i == 0:
+                last, nxt = "자동 계산 (호출 확인 − 알림 카운트)", ""
+            else:
+                rec = self.task_records(i, all_days)
+                if rec:
+                    d, tm, r, _, desk, _ = rec[-1]
+                    wd = WEEK_KO[date.fromisoformat(d).weekday()]
+                    last = "%s (%s) %s · %s%s" % (d[5:].replace("-", "/"), wd, tm[:5] or "시각 없음", room_label(r),
+                                                  (" · " + desk) if desk else "")
+                else:
+                    last = "최근 3달 기록 없음"
+                if a == b:
+                    nxt = "같음"
+                else:
+                    nxt = "%s (%d건 적음)" % (room_label("1" if a < b else "2"), abs(a - b))
+            self.tk_tree.insert("", "end", iid=str(i), values=(NAMES[i], a, b, a + b, last, nxt))
+        if str(self.tk_sel) in self.tk_tree.get_children():
+            self.tk_tree.selection_set(str(self.tk_sel))
+        self.render_task_list()
+
+    def render_task_list(self):
+        sel = self.tk_tree.selection()
+        if sel:
+            self.tk_sel = int(sel[0])
+        t = self.tk_sel
+        self.tk_list.delete(*self.tk_list.get_children())
+        if not self.data:
+            return
+        span = ("%s 하루" % self.day) if self.span.get() == "day" else ("%d년 %d월" % (self.month.year, self.month.month))
+        if t == 0:
+            self.tk_head.config(text="%s · %s — 문진/동의서는 따로 누르는 기록이 없어 목록이 없습니다" % (NAMES[t], span))
+            return
+        rec = self.task_records(t, self._period_days())
+        self.tk_head.config(text="%s · %s — %d건 (위 표에서 업무를 고르면 바뀝니다)" % (
+            NAMES[t], span, sum(x[3] for x in rec)))
+        last_day = None
+        for d, tm, r, n, desk, note in reversed(rec):
+            wd = WEEK_KO[date.fromisoformat(d).weekday()]
+            self.tk_list.insert("", "end", values=(
+                "%s (%s)" % (d[5:].replace("-", "/"), wd) if d != last_day else "", tm[:5] or "—",
+                room_label(r), n, desk or "—", note), tags=("r" + r,))
+            last_day = d
+        if not rec:
+            self.tk_list.insert("", "end", values=("", "", "기록 없음", "", "", ""))
 
     # --- 상세 기록 ---
     def build_det(self):
