@@ -16536,6 +16536,9 @@ class DeskApp:
         if not ids:
             return
         tid = max(ids)   # 가장 최근에 등록한 환자 (접수 시각 기준)
+        if self.msg_of_ticket(r, tid):   # 2인 알림으로 들어온 대기 → 알림도 같이 취소 (과장님 팝업 닫힘)
+            self.cancel_msg(r)
+            return
         self.live = mirror_apply(self.live, "put", "/rooms/%s/queue/%s" % (r, tid), None)
         self.render()
         db = self.db
@@ -16711,9 +16714,17 @@ class DeskApp:
         if isinstance(v, dict):
             self._write_queue({(r, tid): dict(v, k=k)})
 
+    def msg_of_ticket(self, r, tid):
+        """이 대기 건을 만든 진료실 알림이 아직 살아 있으면 True"""
+        m = dig(self.live, "rooms", r, "msg")
+        return isinstance(m, dict) and m.get("tid") == tid and not m.get("cancelled")
+
     def drop_ticket(self, r, tid):
         """대기 한 건 삭제 → 지운 건은 '오늘 기록'에서 되살릴 수 있게 보관"""
         v = self._queue(r).get(tid)
+        if isinstance(v, dict) and self.msg_of_ticket(r, tid):
+            self.cancel_msg(r)   # 2인 알림으로 들어온 대기 → 알림도 같이 취소
+            return
         if isinstance(v, dict):
             kept = dict(v, deleted_at=now_hms(), deleted_by=self.cfg.get("name", "데스크"))
             self._write_queue({(r, tid): None}, extra={"live/rooms/%s/trash/%s" % (r, tid): kept})
