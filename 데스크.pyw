@@ -1201,20 +1201,21 @@ class RecordWindow:
 
     # --- 업무별 ---
     def task_records(self, task, days):
-        """업무 하나의 기록 목록 [(날짜, 시각, 진료실, 인원, 데스크, 비고)] (취소 제외)"""
+        """업무 하나의 기록 목록 [(날짜, 시각, 진료실, 인원, 데스크, 비고, 기록 키, 사유)] (취소 제외)"""
         _, ev, legacy, _ = self.data
         out = []
         for day in days:
             node = ev.get(day) if isinstance(ev.get(day), dict) else {}
-            for e in live_events(node).values():
+            for key, e in live_events(node).items():
                 if isinstance(e, dict) and task_of(e.get("task")) == task and e.get("room") in ROOMS:
                     out.append((day, str(e.get("time", "")), e.get("room"), 1, e.get("desk") or "",
-                                "2인" if e.get("team") else ("직접 입력" if e.get("auto") != "msg" else "")))
+                                "2인" if e.get("team") else ("직접 입력" if e.get("auto") != "msg" else ""),
+                                key, str(e.get("reason") or "")))
             for r in ROOMS:   # 이전 버전 기록 (시각 없음)
                 lv = (legacy.get(r) or {}).get(day)
                 c = legacy_counts(legacy_apply({}, "put", "/", lv))[task] if lv else 0
                 if c:
-                    out.append((day, "", r, c, "", "이전 버전"))
+                    out.append((day, "", r, c, "", "이전 버전", None, ""))
         out.sort()
         return out
 
@@ -1236,12 +1237,27 @@ class RecordWindow:
         self.tk_head.pack(fill="x")
         box = tk.Frame(wrap, bg="white", highlightthickness=1, highlightbackground="#dfe5ee")
         box.pack(fill="both", expand=True)
-        cols2 = (("day", "날짜", 140), ("time", "시각", 90), ("room", "진료실", 130), ("n", "인원", 70),
-                 ("desk", "알림 보낸 데스크", 150), ("note", "비고", 140))
-        self.tk_list = ttk.Treeview(box, columns=[c[0] for c in cols2], show="headings", style="Rec.Treeview")
+        rbar = tk.Frame(wrap, bg="#fff6dc", highlightthickness=1, highlightbackground="#f0d98c", padx=10, pady=8)
+        rbar.pack(fill="x", side="bottom", pady=(8, 0), before=box)
+        tk.Label(rbar, text="✎ 사유", bg="#fff6dc", fg="#6b4a00", font=(FONT, 12, "bold")).pack(side="left")
+        self.rs_var = tk.StringVar(master=self.win)
+        self.rs_entry = tk.Entry(rbar, textvariable=self.rs_var, font=(FONT, 12), relief="solid", bd=1)
+        self.rs_entry.pack(side="left", fill="x", expand=True, padx=8, ipady=3)
+        self.rs_entry.bind("<Return>", lambda e: self.save_reason())
+        tk.Button(rbar, text="저장", font=(FONT, 11, "bold"), bg="#ffe08a", relief="groove",
+                  command=self.save_reason).pack(side="left")
+        self.rs_info = tk.Label(rbar, bg="#fff6dc", fg="#8a6d1d", font=(FONT, 10),
+                                text="아래 목록에서 한 줄을 고르고 적으세요")
+        self.rs_info.pack(side="left", padx=(10, 0))
+        cols2 = (("day", "날짜", 110), ("time", "시각", 70), ("room", "진료실", 110), ("n", "인원", 50),
+                 ("desk", "알림 보낸 데스크", 120), ("note", "비고", 90), ("reason", "사유", 360))
+        self.tk_list = ttk.Treeview(box, columns=[c[0] for c in cols2], show="headings", style="Rec.Treeview",
+                                    selectmode="browse")
         for c, t, w in cols2:
             self.tk_list.heading(c, text=t)
-            self.tk_list.column(c, width=w, anchor="center")
+            self.tk_list.column(c, width=w, anchor="w" if c == "reason" else "center")
+        self.tk_list.bind("<<TreeviewSelect>>", lambda e: self.pick_reason())
+        self.tk_rows = {}
         self.tk_list.tag_configure("r1", foreground=C1)
         self.tk_list.tag_configure("r2", foreground=C2)
         sb = ttk.Scrollbar(box, orient="vertical", command=self.tk_list.yview)
@@ -1273,7 +1289,7 @@ class RecordWindow:
             else:
                 rec = self.task_records(i, all_days)
                 if rec:
-                    d, tm, r, _, desk, _ = rec[-1]
+                    d, tm, r, _, desk = rec[-1][:5]
                     wd = WEEK_KO[date.fromisoformat(d).weekday()]
                     last = "%s (%s) %s · %s%s" % (d[5:].replace("-", "/"), wd, tm[:5] or "시각 없음", room_label(r),
                                                   (" · " + desk) if desk else "")
@@ -1294,6 +1310,8 @@ class RecordWindow:
             self.tk_sel = int(sel[0])
         t = self.tk_sel
         self.tk_list.delete(*self.tk_list.get_children())
+        self.tk_rows = {}
+        self.rs_var.set("")
         if not self.data:
             return
         span = ("%s 하루" % self.day) if self.span.get() == "day" else ("%d년 %d월" % (self.month.year, self.month.month))
@@ -1304,14 +1322,53 @@ class RecordWindow:
         self.tk_head.config(text="%s · %s — %d건 (위 표에서 업무를 고르면 바뀝니다)" % (
             NAMES[t], span, sum(x[3] for x in rec)))
         last_day = None
-        for d, tm, r, n, desk, note in reversed(rec):
+        for i_, (d, tm, r, n, desk, note, key, reason) in enumerate(reversed(rec)):
             wd = WEEK_KO[date.fromisoformat(d).weekday()]
-            self.tk_list.insert("", "end", values=(
+            iid = self.tk_list.insert("", "end", iid="%s|%s|%d" % (d, key or r, i_), values=(
                 "%s (%s)" % (d[5:].replace("-", "/"), wd) if d != last_day else "", tm[:5] or "—",
-                room_label(r), n, desk or "—", note), tags=("r" + r,))
+                room_label(r), n, desk or "—", note, reason), tags=("r" + r,))
+            self.tk_rows[iid] = (d, key, reason, tm[:5], r)
             last_day = d
         if not rec:
             self.tk_list.insert("", "end", values=("", "", "기록 없음", "", "", ""))
+
+    def pick_reason(self):
+        sel = self.tk_list.selection()
+        x = self.tk_rows.get(sel[0]) if sel else None
+        if not x:
+            return
+        d, key, reason, tm, r = x
+        self.rs_var.set(reason)
+        if key:
+            self.rs_info.config(text="%s %s %s 기록 · Enter 또는 저장" % (d[5:].replace("-", "/"), tm, room_label(r)))
+            self.rs_entry.focus_set()
+        else:
+            self.rs_info.config(text="이전 버전 기록에는 사유를 적을 수 없습니다")
+
+    def save_reason(self):
+        sel = self.tk_list.selection()
+        x = self.tk_rows.get(sel[0]) if sel else None
+        if not x or not x[1]:
+            self.rs_info.config(text="아래 목록에서 한 줄을 먼저 고르세요")
+            return
+        d, key, _, _, _ = x
+        text = self.rs_var.get().strip()[:200]
+        _, ev, _, _ = self.data
+        e = dig(ev, d, "events", key)
+        if isinstance(e, dict):   # 화면 먼저 바꿈
+            if text:
+                e["reason"] = text
+            else:
+                e.pop("reason", None)
+        keep = sel[0]
+        self.render_task_list()
+        if keep in self.tk_list.get_children():
+            self.tk_list.selection_set(keep)
+            self.tk_list.see(keep)
+        db, path = self.db, "days/%s/events/%s/reason" % (d, key)
+        self.runner.submit(lambda: db.put(path, text) if text else db.delete(path),
+                           lambda _: self.rs_info.config(text="✔ 사유 저장됨" if text else "✔ 사유 지움"),
+                           lambda e_: self.rs_info.config(text="저장 실패: %s" % e_))
 
     # --- 상세 기록 ---
     def build_det(self):
@@ -16231,6 +16288,9 @@ class DeskApp:
                 RoundButton(mbr, text=label, bg=bgc, fg=fgc, font=(FONT, 10, "bold"), height=36, radius=10,
                             command=lambda r=r, label=label: self.send_msg(r, label)).grid(
                     row=row_, column=col_, columnspan=span_, sticky="ew", padx=2, pady=2)
+            RoundButton(mbr, text="✉ 기타 (쪽지 보내기)", bg="#eef1f6", fg="#3b4a63", font=(FONT, 10, "bold"),
+                        height=32, radius=10, command=lambda r=r: self.note_dialog(r)).grid(
+                row=9, column=0, columnspan=6, sticky="ew", padx=2, pady=(2, 2))
             mrow2 = tk.Frame(mb, bg="#eaf2fc")
             mrow2.pack(fill="x")
             msginfo = tk.Label(mrow2, bg="#eaf2fc", fg="#8a6d1d", font=(FONT, 8), anchor="w")
@@ -16401,7 +16461,8 @@ class DeskApp:
             if m and m.get("d") == today() and call_age(m) < 1800:
                 state = ("취소함" if m.get("cancelled") else
                          "✔ 과장님 확인" if m.get("acked") else "확인 전")
-                w["msginfo"].config(text="%s '%s' 보냄 · %s" % (m.get("time", "")[:5], m.get("label", ""), state),
+                w["msginfo"].config(text="%s '%s' 보냄 · %s" % (m.get("time", "")[:5], ("쪽지: " + m.get("text", "")[:14]) if m.get("note")
+                                                       else m.get("label", ""), state),
                                     fg="#21804c" if m.get("acked") else "#8a6d1d")
                 if m.get("cancelled"):   # 과장님 확인 뒤에도 취소 가능 (카운트도 빠짐)
                     w["msgcancel"].pack_forget()
@@ -16799,7 +16860,41 @@ class DeskApp:
                 self.alert(r, call.get("time", ""), unowned, again)
 
     # ---------- 데스크 → 진료실 알림 ----------
-    def send_msg(self, r, label, force_two=False):
+    def note_dialog(self, r):
+        """✉ 기타: 직접 적은 내용을 과장님께 쪽지로 (대기·카운트 변화 없음)"""
+        if not self.need_db():
+            return
+        win = tk.Toplevel(self.root)
+        win.title("%s에 쪽지" % room_label(r))
+        win.attributes("-topmost", True)
+        win.configure(bg="#f7f9fd", padx=16, pady=14)
+        win.geometry("+%d+%d" % (self.root.winfo_rootx() + 40, self.root.winfo_rooty() + 120))
+        tk.Label(win, text="✉ %s 과장님께 쪽지" % room_label(r), bg="#f7f9fd", font=(FONT, 13, "bold"),
+                 fg="#1f2f48").pack(anchor="w")
+        tk.Label(win, text="대기·카운트는 바뀌지 않아요", bg="#f7f9fd",
+                 fg="#8a6d1d", font=(FONT, 9)).pack(anchor="w", pady=(2, 8))
+        txt = tk.Text(win, width=36, height=4, font=(FONT, 12), wrap="word", relief="solid", bd=1)
+        txt.pack(fill="both", expand=True)
+        txt.focus_set()
+        row = tk.Frame(win, bg="#f7f9fd")
+        row.pack(fill="x", pady=(10, 0))
+
+        def send(event=None):
+            body = " ".join(txt.get("1.0", "end").split())[:200]
+            if not body:
+                return "break"
+            win.destroy()
+            self.send_msg(r, "기타", note=body)
+            return "break"
+
+        txt.bind("<Return>", send)            # Enter = 보내기
+        txt.bind("<Shift-Return>", lambda e: None)   # Shift+Enter = 줄바꿈
+        RoundButton(row, text="보내기", bg="#ffd98a", fg="#6b4a00", font=(FONT, 11, "bold"), height=36,
+                    radius=10, width=110, command=send).pack(side="right")
+        RoundButton(row, text="닫기", bg="#eef1f6", fg="#3b4a63", font=(FONT, 11), height=36, radius=10,
+                    width=80, command=win.destroy).pack(side="right", padx=6)
+
+    def send_msg(self, r, label, force_two=False, note=None):
         if not self.need_db():
             return
         if not self.online:
@@ -16815,7 +16910,10 @@ class DeskApp:
                "d": today(), "from": self.cfg.get("name", "데스크")}
         patch = {"live/rooms/%s/msg" % r: val}
         two = getattr(self, "two", {}).get(r)
-        if force_two or (two is not None and two.get()):
+        if note is not None:   # 기타 쪽지: 대기·카운트 없음, 2인 체크와 무관
+            val["text"] = note
+            val["note"] = True
+        elif force_two or (two is not None and two.get()):
             # 2인 함께: 대기에 2인 한 건 추가(+2), 과장님 팝업 1번(확인하면 그 업무 +2), 호출 확인하면 대기 −2
             val["n"] = 2
             if msg_task(label) == 0:
