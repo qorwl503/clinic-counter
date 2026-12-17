@@ -16222,7 +16222,8 @@ class DeskApp:
                 self.cfg["msg_buttons"] = list(DEFAULT_MSG_BUTTONS)
             for c in range(6):
                 mbr.columnconfigure(c, weight=1, uniform="m")
-            for i, label in enumerate(self.cfg.get("msg_buttons") or DEFAULT_MSG_BUTTONS):
+            labels = list(self.cfg.get("msg_buttons") or DEFAULT_MSG_BUTTONS)
+            for i, label in enumerate(labels):
                 k = msg_task(label)
                 bgc, fgc = TASK_COLORS.get(k, ("#ffeab5", "#6b4a00"))
                 # 윗줄 2개(특수검진·종검결과설명) 크게, 아랫줄 3개(폐암사후·종검상담·예방접종예진)
@@ -16511,6 +16512,11 @@ class DeskApp:
     def add(self, r, task=None):
         if not self.need_db():
             return
+        two = getattr(self, "two", {}).get(r)
+        if task is None and two is not None and two.get():
+            # '2인 함께' 체크 + 대기 등록 = 문진/동의서 2인 (대기 +2, 과장님께 안내 팝업)
+            self.send_msg(r, "문진/동의서", force_two=True)
+            return
         tid = new_id()
         val = {"t": now_hms(), "d": today(), "r0": r}   # r0 = 처음 등록한 진료실 (옆방으로 옮겨도 남음)
         if task is not None:
@@ -16782,7 +16788,7 @@ class DeskApp:
                 self.alert(r, call.get("time", ""), unowned, again)
 
     # ---------- 데스크 → 진료실 알림 ----------
-    def send_msg(self, r, label):
+    def send_msg(self, r, label, force_two=False):
         if not self.need_db():
             return
         if not self.online:
@@ -16798,19 +16804,23 @@ class DeskApp:
                "d": today(), "from": self.cfg.get("name", "데스크")}
         patch = {"live/rooms/%s/msg" % r: val}
         two = getattr(self, "two", {}).get(r)
-        if two is not None and two.get():
-            # 2인 함께: 팝업 1번, 확인하면 그 업무 +2, 맨 앞 대기 2건을 한 팀(2인)으로 묶음
+        if force_two or (two is not None and two.get()):
+            # 2인 함께: 대기에 2인 한 건 추가(+2), 과장님 팝업 1번(확인하면 그 업무 +2), 호출 확인하면 대기 −2
             val["n"] = 2
-            val["text"] = val["text"].replace(" 대기중입니다", " 2인 대기중입니다 (두 분 함께)")
-            q = self._queue(r)
-            ids = [t for t in tickets_today(dig(self.live, "rooms", r)) if isinstance(q.get(t), dict)]
-            if ids:
-                team = dict(q[ids[0]], n=2)
-                if len(ids) > 1 and ticket_n(q[ids[1]]) == 1 and ticket_n(q[ids[0]]) == 1:
-                    team["with"] = ids[1]
-                    patch["live/rooms/%s/queue/%s" % (r, ids[1])] = None
-                patch["live/rooms/%s/queue/%s" % (r, ids[0])] = team
-            two.set(False)   # 보낸 뒤 자동 해제
+            if msg_task(label) == 0:
+                val["text"] = "과장님, 수검자 2명 동시에 문진/상담 원하십니다"
+            else:
+                val["text"] = val["text"].replace(" 대기중입니다", " 2인 대기중입니다 (두 분 함께)")
+            tid = new_id()
+            ticket = {"t": val["time"], "d": val["d"], "r0": r, "n": 2}
+            if msg_task(label) is not None:
+                ticket["k"] = msg_task(label)
+            val["tid"] = tid   # 알림을 취소하면 이 2인 대기도 같이 뺌
+            patch["live/rooms/%s/queue/%s" % (r, tid)] = ticket
+            patch["live/rooms/%s/lastreg" % r] = {"t": val["time"], "d": val["d"],
+                                                 "desk": self.cfg.get("name", "데스크")}
+            if two is not None:
+                two.set(False)   # 보낸 뒤 자동 해제
         for p, v in patch.items():
             self.live = mirror_apply(self.live, "put", "/" + p[len("live/"):], v)
         self.render()
@@ -16826,6 +16836,11 @@ class DeskApp:
         self.render()
         db, mid, day = self.db, m.get("id"), m.get("d") or today()
         writes = {"live/rooms/%s/msg/cancelled" % r: True}
+        tid = m.get("tid")
+        if tid and isinstance(self._queue(r).get(tid), dict):   # 2인 알림으로 넣은 대기는 같이 뺌 (아직 안 들어갔으면)
+            writes["live/rooms/%s/queue/%s" % (r, tid)] = None
+            self.live = mirror_apply(self.live, "put", "/rooms/%s/queue/%s" % (r, tid), None)
+            self.render()
 
         def job():
             if m.get("acked") and mid:   # 이미 확인해서 카운트됐으면 그 카운트도 취소 표시 (2인이면 2건)
