@@ -16294,10 +16294,11 @@ class DeskApp:
             RoundButton(mbr, text="✉ 기타 (쪽지)", bg="#eef1f6", fg="#3b4a63", font=(FONT, 10, "bold"),
                         height=32, radius=10, command=lambda r=r: self.note_dialog(r)).grid(
                 row=9, column=0, columnspan=3, sticky="ew", padx=2, pady=(2, 2))
-            # 팀장 상의: 누르면 옆방 진료실 화면에 '팀장님 ○번 진료실 상의중' 문구 (알림·소리 없음), 다시 누르면 끝
+            # 팀장 상의: 누르면 이 방 진료실 화면과 이 칸에 '팀장님 옆방 진료실 상의중' 문구 (알림·소리 없음), 다시 누르면 끝
             leader = RoundButton(mbr, text="팀장 상의", bg="#e9f4ee", fg="#25613f", font=(FONT, 10, "bold"),
                                  height=32, radius=10, command=lambda r=r: self.toggle_leader(r))
             leader.grid(row=9, column=3, columnspan=3, sticky="ew", padx=2, pady=(2, 2))
+            leaderinfo = tk.Label(mb, bg="#e3f3ea", fg="#25613f", font=(FONT, 11, "bold"), anchor="w", padx=8, pady=3)
             mrow2 = tk.Frame(mb, bg="#eaf2fc")
             mrow2.pack(fill="x")
             msginfo = tk.Label(mrow2, bg="#eaf2fc", fg="#8a6d1d", font=(FONT, 8), anchor="w")
@@ -16321,7 +16322,7 @@ class DeskApp:
                 rows.append(lab)
             self.w[r] = {"box": box, "own": own, "big": big, "done": done, "brow": brow, "call": call,
                          "ack": ack, "head": head, "btns": btns, "tl": tl, "rows": rows, "count": count, "grid": grid,
-                         "mb": mb, "mbr": mbr, "mhead": mhead, "leader": leader, "twob": twob, "msginfo": msginfo, "mrow2": mrow2, "msgcancel": msgcancel, "waitinfo": waitinfo}
+                         "mb": mb, "mbr": mbr, "mhead": mhead, "leader": leader, "leaderinfo": leaderinfo, "twob": twob, "msginfo": msginfo, "mrow2": mrow2, "msgcancel": msgcancel, "waitinfo": waitinfo}
 
         bottom = tk.Frame(f, bg=BG)
         bottom.pack(fill="x", side="bottom")
@@ -16482,6 +16483,12 @@ class DeskApp:
             ld = self.leader_on(r)
             w["leader"].config(text="● 팀장 상의중" if ld else "팀장 상의",
                                bg="#3f9a66" if ld else "#e9f4ee", fg="white" if ld else "#25613f")
+            if ld:
+                w["leaderinfo"].config(text="🧑‍💼 팀장님 %s 상의중 (%s~)" % (room_label("2" if r == "1" else "1"),
+                                                                     ld.get("t", "")[:5]))
+                w["leaderinfo"].pack(fill="x", pady=(3, 0), after=w["mbr"])
+            else:
+                w["leaderinfo"].pack_forget()
             for key in ("box", "btns", "grid", "tl", "brow", "call", "mb", "mbr", "mhead", "mrow2", "msginfo",
                         "waitinfo"):
                 w[key].config(bg=color)

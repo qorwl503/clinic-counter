@@ -16551,8 +16551,9 @@ class DoctorApp:
         else:
             self.w["staffinfo"].config(text="")
             self.w["staff"].config(text="🙋 직원 호출")
+        # 데스크의 이 방 칸에서 '팀장 상의'를 누르면 → 이 방 화면에 '팀장님 옆방 상의중'
         other = "2" if self.room == "1" else "1"
-        ld = dig(self.live, "leader", other)
+        ld = dig(self.live, "leader", self.room)
         if isinstance(ld, dict) and ld.get("d") == today():
             self.w["leader"].config(text="🧑‍💼 팀장님 %s 상의중 (%s~)" % (room_label(other), ld.get("t", "")[:5]))
             self.w["leader"].pack(fill="x", pady=(6, 0), after=self.w["staff"].master)
