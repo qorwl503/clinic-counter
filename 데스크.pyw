@@ -928,7 +928,7 @@ C1, C2 = "#2f6fd6", "#c06a2b"   # 7번 파랑 · 8번 주황
 class RecordWindow:
     """데스크 📊 기록 / 진료실 📅 기록 → 같은 큰 창 (최대화·크기 조절)"""
 
-    def __init__(self, parent, db, runner, topmost=False, tab=1):
+    def __init__(self, parent, db, runner, topmost=False, tab=1, task=None):
         self.db, self.runner = db, runner
         self.month = date.today().replace(day=1)
         self.day = today()
@@ -980,6 +980,9 @@ class RecordWindow:
         self.t_cal, self.t_cmp, self.t_task, self.t_det = self.nb.frames
         self.build_cmp()
         self.build_task()
+        if task is not None and task in VISIBLE_TASKS:   # 업무 칸을 눌러 열면 그 업무 + 이번 달
+            self.tk_sel = task
+            self.span.set("month")
         self.build_det()
         self.nb.select({1: 0, 2: 1, 3: 3, 4: 2}.get(int(tab), 0))   # 1 달력 · 2 진료실 비교 · 3 상세 기록 · 4 업무별
         self.load()
@@ -16288,9 +16291,13 @@ class DeskApp:
                 RoundButton(mbr, text=label, bg=bgc, fg=fgc, font=(FONT, 10, "bold"), height=36, radius=10,
                             command=lambda r=r, label=label: self.send_msg(r, label)).grid(
                     row=row_, column=col_, columnspan=span_, sticky="ew", padx=2, pady=2)
-            RoundButton(mbr, text="✉ 기타 (쪽지 보내기)", bg="#eef1f6", fg="#3b4a63", font=(FONT, 10, "bold"),
+            RoundButton(mbr, text="✉ 기타 (쪽지)", bg="#eef1f6", fg="#3b4a63", font=(FONT, 10, "bold"),
                         height=32, radius=10, command=lambda r=r: self.note_dialog(r)).grid(
-                row=9, column=0, columnspan=6, sticky="ew", padx=2, pady=(2, 2))
+                row=9, column=0, columnspan=3, sticky="ew", padx=2, pady=(2, 2))
+            # 팀장 상의: 누르면 옆방 진료실 화면에 '팀장님 ○번 진료실 상의중' 문구 (알림·소리 없음), 다시 누르면 끝
+            leader = RoundButton(mbr, text="팀장 상의", bg="#e9f4ee", fg="#25613f", font=(FONT, 10, "bold"),
+                                 height=32, radius=10, command=lambda r=r: self.toggle_leader(r))
+            leader.grid(row=9, column=3, columnspan=3, sticky="ew", padx=2, pady=(2, 2))
             mrow2 = tk.Frame(mb, bg="#eaf2fc")
             mrow2.pack(fill="x")
             msginfo = tk.Label(mrow2, bg="#eaf2fc", fg="#8a6d1d", font=(FONT, 8), anchor="w")
@@ -16314,7 +16321,7 @@ class DeskApp:
                 rows.append(lab)
             self.w[r] = {"box": box, "own": own, "big": big, "done": done, "brow": brow, "call": call,
                          "ack": ack, "head": head, "btns": btns, "tl": tl, "rows": rows, "count": count, "grid": grid,
-                         "mb": mb, "mbr": mbr, "mhead": mhead, "twob": twob, "msginfo": msginfo, "mrow2": mrow2, "msgcancel": msgcancel, "waitinfo": waitinfo}
+                         "mb": mb, "mbr": mbr, "mhead": mhead, "leader": leader, "twob": twob, "msginfo": msginfo, "mrow2": mrow2, "msgcancel": msgcancel, "waitinfo": waitinfo}
 
         bottom = tk.Frame(f, bg=BG)
         bottom.pack(fill="x", side="bottom")
@@ -16472,6 +16479,9 @@ class DeskApp:
                 w["msginfo"].config(text="")
                 w["msgcancel"].pack_forget()
             w["twob"].config(bg="#e4ddfb" if self.two[r].get() else "white")
+            ld = self.leader_on(r)
+            w["leader"].config(text="● 팀장 상의중" if ld else "팀장 상의",
+                               bg="#3f9a66" if ld else "#e9f4ee", fg="white" if ld else "#25613f")
             for key in ("box", "btns", "grid", "tl", "brow", "call", "mb", "mbr", "mhead", "mrow2", "msginfo",
                         "waitinfo"):
                 w[key].config(bg=color)
@@ -16860,6 +16870,21 @@ class DeskApp:
                 self.alert(r, call.get("time", ""), unowned, again)
 
     # ---------- 데스크 → 진료실 알림 ----------
+    def leader_on(self, r):
+        """오늘 켜 둔 '팀장 상의중' 표시 (없으면 None)"""
+        v = dig(self.live, "leader", r)
+        return v if isinstance(v, dict) and v.get("d") == today() else None
+
+    def toggle_leader(self, r):
+        if not self.need_db():
+            return
+        val = None if self.leader_on(r) else {"t": now_hms(), "d": today(), "desk": self.cfg.get("name", "데스크")}
+        self.live = mirror_apply(self.live, "put", "/leader/%s" % r, val)
+        self.render()
+        db = self.db
+        self.runner.submit(lambda: db.put("live/leader/%s" % r, val) if val else db.delete("live/leader/%s" % r),
+                           fail=self.fail)
+
     def note_dialog(self, r):
         """✉ 기타: 직접 적은 내용을 과장님께 쪽지로 (대기·카운트 변화 없음)"""
         if not self.need_db():
@@ -17140,7 +17165,7 @@ class DeskApp:
     def task_detail(self, r, i):
         if not self.need_db():
             return
-        TaskDetail(self.root, self.db, self.runner, r, i, self.top_var.get())
+        RecordWindow(self.root, self.db, self.runner, self.top_var.get(), 4, task_of(i))
 
     def stats(self, tab=1):
         if not self.need_db():

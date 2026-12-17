@@ -928,7 +928,7 @@ C1, C2 = "#2f6fd6", "#c06a2b"   # 7번 파랑 · 8번 주황
 class RecordWindow:
     """데스크 📊 기록 / 진료실 📅 기록 → 같은 큰 창 (최대화·크기 조절)"""
 
-    def __init__(self, parent, db, runner, topmost=False, tab=1):
+    def __init__(self, parent, db, runner, topmost=False, tab=1, task=None):
         self.db, self.runner = db, runner
         self.month = date.today().replace(day=1)
         self.day = today()
@@ -980,6 +980,9 @@ class RecordWindow:
         self.t_cal, self.t_cmp, self.t_task, self.t_det = self.nb.frames
         self.build_cmp()
         self.build_task()
+        if task is not None and task in VISIBLE_TASKS:   # 업무 칸을 눌러 열면 그 업무 + 이번 달
+            self.tk_sel = task
+            self.span.set("month")
         self.build_det()
         self.nb.select({1: 0, 2: 1, 3: 3, 4: 2}.get(int(tab), 0))   # 1 달력 · 2 진료실 비교 · 3 상세 기록 · 4 업무별
         self.load()
@@ -16163,7 +16166,8 @@ class DoctorApp:
                         Stream(self.db, "days/" + self.events_day, self.inbox, "events"),
                         Stream(self.db, "legacy/%s/%s" % (self.room, self.events_day), self.inbox, "legacy"),
                         Stream(self.db, "live/assign", self.inbox, "assign"),
-                        Stream(self.db, "live/desks", self.inbox, "desks")]
+                        Stream(self.db, "live/desks", self.inbox, "desks"),
+                        Stream(self.db, "live/leader", self.inbox, "leader")]
         for s in self.streams:
             s.start()
 
@@ -16184,7 +16188,7 @@ class DoctorApp:
                     continue
                 if tag == "legacy":
                     self.legacy = legacy_apply(self.legacy, ev, path, data)
-                elif tag in ("assign", "desks"):
+                elif tag in ("assign", "desks", "leader"):
                     self.live = mirror_apply(self.live, ev, "/" + tag + path.rstrip("/") if path != "/" else "/" + tag, data)
                 elif tag == "room":
                     self.room_node = mirror_apply(self.room_node, ev, path, data)
@@ -16356,6 +16360,8 @@ class DoctorApp:
         self.w["staffcancel"] = RoundButton(srow, text="직원 호출 취소", bg="#fbe9e9", fg="#a94848",
                                             font=(FONT, 9, "bold"), height=28, radius=8, width=104,
                                             command=self.cancel_staff)
+        self.w["leader"] = tk.Label(o, bg="#e3f3ea", fg="#25613f", font=(FONT, 12, "bold"), anchor="w",
+                                    padx=10, pady=5)   # 옆방에서 팀장님과 상의중일 때만 보임
         self.w["recv"] = tk.Label(o, bg=BG, font=(FONT, 9, "bold"), anchor="w")
         mrow = tk.Frame(o, bg=BG)
         mrow.pack(fill="x", pady=(2, 2))
@@ -16545,6 +16551,13 @@ class DoctorApp:
         else:
             self.w["staffinfo"].config(text="")
             self.w["staff"].config(text="🙋 직원 호출")
+        other = "2" if self.room == "1" else "1"
+        ld = dig(self.live, "leader", other)
+        if isinstance(ld, dict) and ld.get("d") == today():
+            self.w["leader"].config(text="🧑‍💼 팀장님 %s 상의중 (%s~)" % (room_label(other), ld.get("t", "")[:5]))
+            self.w["leader"].pack(fill="x", pady=(6, 0), after=self.w["staff"].master)
+        else:
+            self.w["leader"].pack_forget()
         # 켜진 데스크가 하나도 없을 때만 경고 표시
         no_desk = (self.db is not None and self.online and
                    not [d for d in (dig(self.live, "desks") or {}) if desk_alive(self.live, d, self.seen)])
@@ -16904,7 +16917,8 @@ class DoctorApp:
         if self.db is None:
             self.flash("먼저 ⚙ 설정에서 연결하세요.")
             return
-        TaskDetail(self.root, self.db, self.runner, self.room, task, self.top_var.get())
+        # 업무 칸 누르면 기록창 '업무별' 탭 (건수·마지막·목록·사유)
+        RecordWindow(self.root, self.db, self.runner, self.top_var.get(), 4, task_of(task))
 
     def stats(self):
         if self.db is None:
