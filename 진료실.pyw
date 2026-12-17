@@ -883,15 +883,6 @@ def day_summary(node, room, day, legacy_day=None):
     return total, counts, am, pm
 
 
-def both_up_minutes(node):
-    """두 진료실 프로그램이 동시에 켜져 있던 분 수 (기록 없으면 None)"""
-    up = dig(node or {}, "up") or {}
-    sets = [set((up.get(r) or {}).keys()) for r in ROOMS]
-    if not all(sets):
-        return None
-    return len(sets[0] & sets[1])
-
-
 def hourly_in(node, room):
     """시간대별 입실 인원 {시: 인원} (입실 취소 제외)"""
     out = {}
@@ -901,20 +892,6 @@ def hourly_in(node, room):
             if h.isdigit():
                 out[int(h)] = out.get(int(h), 0) + ticket_n(v)
     return out
-
-
-def both_up_range(node):
-    """두 방 동시 켜짐: (첫 시각, 마지막 시각, 실제로 둘 다 켜져 있던 분) 또는 None"""
-    up = dig(node or {}, "up") or {}
-    sets = [set((up.get(r) or {}).keys()) for r in ROOMS]
-    if not all(sets):
-        return None
-    both = sorted(sets[0] & sets[1])
-    if not both:
-        return None
-    mins = len(both)
-    fmt = lambda m: "%s:%s" % (m[:2], m[2:])
-    return fmt(both[0]), fmt(both[-1]), mins
 
 
 class _Tabs:
@@ -1153,7 +1130,6 @@ class RecordWindow:
         days = [self.day] if self.span.get() == "day" else self.month_days()
         tot = {r: [0, [0] * len(NAMES), 0, 0] for r in ROOMS}
         hours = {r: {} for r in ROOMS}
-        both, first, last, known = 0, None, None, False
         _, ev, _, _ = self.data
         for day in days:
             s = self.summary(day)
@@ -1166,12 +1142,6 @@ class RecordWindow:
                 tot[r][3] += pm
                 for h, n in hourly_in(node, r).items():
                     hours[r][h] = hours[r].get(h, 0) + n
-            rng = both_up_range(node)
-            if rng:
-                known = True
-                both += rng[2]
-                first = rng[0] if first is None else min(first, rng[0])
-                last = rng[1] if last is None else max(last, rng[1])
         for c in self.cmp_tab.winfo_children():
             c.destroy()
         hb = "#eef3fa"
@@ -1200,16 +1170,6 @@ class RecordWindow:
         self._cell(row, 1, "%d / %d" % (a[2], a[3]), fg="#56647b", size=11)
         self._cell(row, 2, "%d / %d" % (b[2], b[3]), fg="#56647b", size=11)
         self._cell(row, 3, "%+d / %+d" % (a[2] - b[2], a[3] - b[3]), fg="#56647b", size=11)
-        row += 1
-        self._cell(row, 0, "두 방 동시 켜짐 시간", fg="#56647b", anchor="w", size=11)
-        if not known:
-            txt = "기록 없음"
-        elif len(days) == 1:
-            txt = "%s ~ %s  (실제 둘 다 켜져 있던 시간 %d시간 %d분)" % (first, last, both // 60, both % 60)
-        else:
-            txt = "합계 %d시간 %d분" % (both // 60, both % 60)
-        tk.Label(self.cmp_tab, text=txt, fg="#22324a", bg="white", font=(FONT, 11), anchor="center",
-                 pady=9).grid(row=row, column=1, columnspan=3, sticky="nsew")
         self.hours = hours
         self.chart_title.config(text="시간대별 입실" + (" (선택한 날)" if len(days) == 1 else " (이번 달 합계)"))
         self.draw_chart()
@@ -16594,7 +16554,6 @@ class DoctorApp:
     def tick(self):
         if self.db and self.events_day != today():
             self.start_streams()
-        self.mark_up()
         self.render()
         self.root.after(5000, self.tick)
 
@@ -16723,17 +16682,6 @@ class DoctorApp:
             self.root.after(5000, self.flush)
 
         self.sender.submit(lambda: db.patch("", op["patch"]), done, failed)
-
-    def mark_up(self):
-        """진료실 프로그램이 켜져 있던 분 기록 (두 방 동시 켜짐 시간 계산용)"""
-        if self.db is None or not self.online:
-            return
-        hm = time.strftime("%H%M")
-        if getattr(self, "last_up", None) == hm:
-            return
-        self.last_up = hm
-        db, path = self.db, "days/%s/up/%s/%s" % (today(), self.room, hm)
-        self.runner.submit(lambda: db.put(path, 1), fail=lambda e: None)
 
     def notice_call(self):
         """🔁 다시 알림: 아까 호출한 환자를 데스크에 다시 알림 (확인 후·10분 후·대기 0명이어도 가능, 인원 변화 없음)"""
